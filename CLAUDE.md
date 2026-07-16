@@ -1,5 +1,9 @@
 # CLAUDE.md
 
+## 编码规范
+
+后端(PHP/TP8)一切新增与重构代码遵循 `docs/tp8-conventions.md`——核实版 TP8 开发规约,复用优先、不造轮子;与 ADR 冲突时 ADR 优先。
+
 ## Agent skills
 
 ### Issue tracker
