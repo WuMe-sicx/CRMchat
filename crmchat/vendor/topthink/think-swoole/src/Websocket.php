@@ -2,10 +2,9 @@
 
 namespace think\swoole;
 
-use Swoole\Server;
-use Swoole\WebSocket\Frame;
+use RuntimeException;
+use Swoole\Http\Response;
 use think\Event;
-use think\Request;
 use think\swoole\websocket\Pusher;
 use think\swoole\websocket\Room;
 
@@ -20,11 +19,6 @@ class Websocket
     protected $app;
 
     /**
-     * @var Server
-     */
-    protected $server;
-
-    /**
      * @var Room
      */
     protected $room;
@@ -32,120 +26,53 @@ class Websocket
     /**
      * Scoket sender's fd.
      *
-     * @var integer
+     * @var string
      */
     protected $sender;
 
-    /**
-     * Recepient's fd or room name.
-     *
-     * @var array
-     */
-    protected $to = [];
-
-    /**
-     * Determine if to broadcast.
-     *
-     * @var boolean
-     */
-    protected $isBroadcast = false;
-
     /** @var Event */
     protected $event;
+
+    /** @var Response|null */
+    protected $client;
+
+    protected $connected = true;
 
     /**
      * Websocket constructor.
      *
      * @param \think\App $app
-     * @param Server $server
      * @param Room $room
      * @param Event $event
      */
-    public function __construct(\think\App $app, Server $server, Room $room, Event $event)
+    public function __construct(\think\App $app, Room $room, Event $event)
     {
-        $this->app    = $app;
-        $this->server = $server;
-        $this->room   = $room;
-        $this->event  = $event;
+        $this->app   = $app;
+        $this->room  = $room;
+        $this->event = $event;
     }
 
     /**
-     * "onOpen" listener.
-     *
-     * @param int $fd
-     * @param Request $request
+     * @return Pusher
      */
-    public function onOpen($fd, Request $request)
+    protected function makePusher()
     {
-        $this->event->trigger('swoole.websocket.Open', $request);
+        return $this->app->invokeClass(Pusher::class);
     }
 
-    /**
-     * "onMessage" listener.
-     *
-     * @param Frame $frame
-     */
-    public function onMessage(Frame $frame)
+    public function to(...$values)
     {
-        $this->event->trigger('swoole.websocket.Message', $frame);
-        $this->event->trigger('swoole.websocket.Event', $this->decode($frame->data));
+        return $this->makePusher()->to(...$values);
     }
 
-    /**
-     * "onClose" listener.
-     *
-     * @param int $fd
-     * @param int $reactorId
-     */
-    public function onClose($fd, $reactorId)
+    public function push($data, $opcode = WEBSOCKET_OPCODE_TEXT)
     {
-        $this->event->trigger('swoole.websocket.Close', $reactorId);
+        $this->makePusher()->to($this->getSender())->push($data, $opcode);
     }
 
-    /**
-     * Set broadcast to true.
-     */
-    public function broadcast(): self
+    public function emit(string $event, ...$data)
     {
-        $this->isBroadcast = true;
-
-        return $this;
-    }
-
-    /**
-     * Get broadcast status value.
-     */
-    public function isBroadcast()
-    {
-        return $this->isBroadcast;
-    }
-
-    /**
-     * Set multiple recipients fd or room names.
-     *
-     * @param integer|string|array
-     *
-     * @return $this
-     */
-    public function to($values): self
-    {
-        $values = is_string($values) || is_int($values) ? func_get_args() : $values;
-
-        foreach ($values as $value) {
-            if (!in_array($value, $this->to)) {
-                $this->to[] = $value;
-            }
-        }
-
-        return $this;
-    }
-
-    /**
-     * Get push destinations (fd or room name).
-     */
-    public function getTo()
-    {
-        return $this->to;
+        $this->makePusher()->to($this->getSender())->emit($event, ...$data);
     }
 
     /**
@@ -180,101 +107,44 @@ class Websocket
         return $this;
     }
 
-    public function push($data)
+    public function setConnected($connected)
     {
-        $fds      = $this->getFds();
-        $assigned = !empty($this->getTo());
-
-        try {
-            if (empty($fds) && $assigned) {
-                return false;
-            }
-
-            $job = new Job([Pusher::class, 'push'], [
-                'sender'      => $this->getSender() ?: 0,
-                'descriptors' => $fds,
-                'broadcast'   => $this->isBroadcast(),
-                'assigned'    => $assigned,
-                'payload'     => $data,
-            ]);
-
-            if ($this->server->taskworker) {
-                $result = $job->run($this->app);
-            } else {
-                $result = $this->server->task($job);
-            }
-
-            return $result !== false;
-        } finally {
-            $this->reset();
-        }
+        $this->connected = $connected;
     }
 
-    public function emit(string $event, ...$data): bool
+    public function isEstablished()
     {
-        return $this->push($this->encode([
-            'type' => $event,
-            'data' => $data,
-        ]));
-    }
-
-    protected function encode($packet)
-    {
-        return json_encode($packet);
-    }
-
-    protected function decode($payload)
-    {
-        $data = json_decode($payload, true);
-
-        return [
-            'type' => $data['type'] ?? null,
-            'data' => $data['data'] ?? null,
-        ];
+        return $this->connected;
     }
 
     /**
      * Close current connection.
-     *
-     * @param int|null $fd
-     * @return boolean
      */
-    public function close(int $fd = null)
+    public function close()
     {
-        return $this->server->close($fd ?: $this->getSender());
+        if ($this->client) {
+            $this->client->close();
+        }
     }
 
     /**
-     * @param int|null $fd
-     * @return bool
+     * @param Response $response
      */
-    public function isEstablished(int $fd = null): bool
+    public function setClient($response)
     {
-        return $this->server->isEstablished($fd ?: $this->getSender());
-    }
-
-    /**
-     * @param int|null $fd
-     * @param int $code
-     * @param string $reason
-     * @return bool
-     */
-    public function disconnect(int $fd = null, int $code = 1000, string $reason = ''): bool
-    {
-        return $this->server->disconnect($fd ?: $this->getSender(), $code, $reason);
+        $this->client = $response;
     }
 
     /**
      * Set sender fd.
      *
-     * @param integer
+     * @param string $fd
      *
      * @return $this
      */
-    public function setSender(int $fd)
+    public function setSender(string $fd)
     {
         $this->sender = $fd;
-        $this->reset();
         return $this;
     }
 
@@ -283,36 +153,9 @@ class Websocket
      */
     public function getSender()
     {
-        return $this->sender;
-    }
-
-    /**
-     * Get all fds we're going to push data to.
-     */
-    protected function getFds()
-    {
-        $to    = $this->getTo();
-        $fds   = array_filter($to, function ($value) {
-            return is_int($value);
-        });
-        $rooms = array_diff($to, $fds);
-
-        foreach ($rooms as $room) {
-            $clients = $this->room->getClients($room);
-            // fallback fd with wrong type back to fds array
-            if (empty($clients) && is_numeric($room)) {
-                $fds[] = $room;
-            } else {
-                $fds = array_merge($fds, $clients);
-            }
+        if (empty($this->sender)) {
+            throw new RuntimeException('Cannot use websocket as current client before handshake!');
         }
-
-        return array_values(array_unique($fds));
-    }
-
-    protected function reset()
-    {
-        $this->isBroadcast = false;
-        $this->to          = [];
+        return $this->sender;
     }
 }

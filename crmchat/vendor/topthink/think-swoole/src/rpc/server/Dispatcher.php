@@ -7,12 +7,11 @@ use ReflectionException;
 use ReflectionMethod;
 use ReflectionNamedType;
 use RuntimeException;
-use Swoole\Server;
+use Swoole\Coroutine\Server\Connection;
 use think\App;
 use think\swoole\contract\rpc\ParserInterface;
 use think\swoole\Middleware;
 use think\swoole\rpc\Error;
-use think\swoole\rpc\File;
 use think\swoole\rpc\Packer;
 use think\swoole\rpc\Protocol;
 use think\swoole\rpc\Sendfile;
@@ -51,16 +50,11 @@ class Dispatcher
 
     protected $services = [];
 
-    protected $server;
-
-    protected $files = [];
-
     protected $middleware = [];
 
-    public function __construct(ParserInterface $parser, Server $server, $services, $middleware = [])
+    public function __construct(ParserInterface $parser, $services, $middleware = [])
     {
         $this->parser = $parser;
-        $this->server = $server;
         $this->prepareServices($services);
         $this->middleware = $middleware;
     }
@@ -154,17 +148,15 @@ class Dispatcher
 
     /**
      * 调度
-     * @param App $app
-     * @param int $fd
-     * @param string|File|Error $data
+     * @param App          $app
+     * @param Connection   $conn
+     * @param string|Error $data
+     * @param array        $files
      */
-    public function dispatch(App $app, int $fd, $data)
+    public function dispatch(App $app, Connection $conn, $data, $files = [])
     {
         try {
             switch (true) {
-                case $data instanceof File:
-                    $this->files[$fd][] = $data;
-                    return;
                 case $data instanceof Error:
                     $result = $data;
                     break;
@@ -173,7 +165,7 @@ class Dispatcher
                     break;
                 default:
                     $protocol = $this->parser->decode($data);
-                    $result   = $this->dispatchWithMiddleware($app, $protocol, $fd);
+                    $result   = $this->dispatchWithMiddleware($app, $protocol, $files);
             }
         } catch (Throwable $e) {
             $result = Error::make($e->getCode(), $e->getMessage());
@@ -183,7 +175,7 @@ class Dispatcher
         if ($result instanceof \think\File) {
             foreach ($this->fread($result) as $string) {
                 if (!empty($string)) {
-                    $this->server->send($fd, $string);
+                    $conn->send($string);
                 }
             }
             $result = Protocol::FILE;
@@ -191,39 +183,79 @@ class Dispatcher
 
         $data = $this->parser->encodeResponse($result);
 
-        $this->server->send($fd, Packer::pack($data));
-        //清空文件缓存
-        unset($this->files[$fd]);
+        $conn->send(Packer::pack($data));
     }
 
-    protected function dispatchWithMiddleware(App $app, Protocol $protocol, $fd)
+    protected function dispatchWithMiddleware(App $app, Protocol $protocol, $files)
     {
-        return Middleware
-            ::make($app, $this->middleware)
-            ->pipeline()
-            ->send($protocol)
-            ->then(function (Protocol $protocol) use ($app, $fd) {
+        $interface = $protocol->getInterface();
+        $method    = $protocol->getMethod();
+        $params    = $protocol->getParams();
 
-                $interface = $protocol->getInterface();
-                $method    = $protocol->getMethod();
-                $params    = $protocol->getParams();
+        //文件参数
+        foreach ($params as $index => $param) {
+            if ($param === Protocol::FILE) {
+                $params[$index] = array_shift($files);
+            }
+        }
 
-                //文件参数
-                foreach ($params as $index => $param) {
-                    if ($param === Protocol::FILE) {
-                        $params[$index] = array_shift($this->files[$fd]);
+        $service = $this->services[$interface] ?? null;
+        if (empty($service)) {
+            throw new RuntimeException(
+                sprintf('Service %s is not founded!', $interface),
+                self::METHOD_NOT_FOUND
+            );
+        }
+
+        $instance    = $app->make($service['class']);
+        $middlewares = array_merge($this->middleware, $this->getServiceMiddlewares($instance, $method));
+
+        return Middleware::make($app, $middlewares)
+                         ->pipeline()
+                         ->send($protocol)
+                         ->then(function () use ($instance, $method, $params) {
+                             return call_user_func_array([$instance, $method], $params);
+                         });
+    }
+
+    protected function getServiceMiddlewares($service, $method)
+    {
+        $middlewares = [];
+
+        $class = new ReflectionClass($service);
+
+        if ($class->hasProperty('middleware')) {
+            $reflectionProperty = $class->getProperty('middleware');
+            $reflectionProperty->setAccessible(true);
+
+            foreach ($reflectionProperty->getValue($service) as $key => $val) {
+                if (!is_int($key)) {
+                    $middleware = $key;
+                    $options    = $val;
+                } elseif (isset($val['middleware'])) {
+                    $middleware = $val['middleware'];
+                    $options    = $val['options'] ?? [];
+                } else {
+                    $middleware = $val;
+                    $options    = [];
+                }
+
+                if ((isset($options['only']) && !in_array($method, (array) $options['only'])) ||
+                    (!empty($options['except']) && in_array($method, (array) $options['except']))) {
+                    continue;
+                }
+
+                if (is_string($middleware) && strpos($middleware, ':')) {
+                    $middleware = explode(':', $middleware);
+                    if (count($middleware) > 1) {
+                        $middleware = [$middleware[0], array_slice($middleware, 1)];
                     }
                 }
 
-                $service = $this->services[$interface] ?? null;
-                if (empty($service)) {
-                    throw new RuntimeException(
-                        sprintf('Service %s is not founded!', $interface),
-                        self::METHOD_NOT_FOUND
-                    );
-                }
+                $middlewares[] = $middleware;
+            }
+        }
 
-                return $app->invoke([$app->make($service['class']), $method], $params);
-            });
+        return $middlewares;
     }
 }

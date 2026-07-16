@@ -41,12 +41,16 @@ class Database extends FailedJob
      */
     public function log($connection, $queue, $payload, $exception)
     {
-        $failed_at = Carbon::now();
+        $fail_time = Carbon::now()->toDateTimeString();
 
         $exception = (string) $exception;
 
         return $this->getTable()->insertGetId(compact(
-            'connection', 'queue', 'payload', 'exception', 'failed_at'
+            'connection',
+            'queue',
+            'payload',
+            'exception',
+            'fail_time'
         ));
     }
 

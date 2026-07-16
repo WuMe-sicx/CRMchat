@@ -3,7 +3,6 @@
 namespace think\swoole\concerns;
 
 use think\App;
-use think\console\Output;
 use think\exception\Handle;
 use Throwable;
 
@@ -32,7 +31,7 @@ trait WithContainer
     /**
      * 获取配置
      * @param string $name
-     * @param null $default
+     * @param mixed $default
      * @return mixed
      */
     public function getConfig(string $name, $default = null)
@@ -45,7 +44,7 @@ trait WithContainer
      * @param string $event
      * @param null $params
      */
-    protected function triggerEvent(string $event, $params = null): void
+    public function triggerEvent(string $event, $params = null): void
     {
         $this->container->event->trigger("swoole.{$event}", $params);
     }
@@ -70,8 +69,6 @@ trait WithContainer
     {
         /** @var Handle $handle */
         $handle = $this->container->make(Handle::class);
-
-        $handle->renderForConsole(new Output(), $e);
 
         $handle->report($e);
     }

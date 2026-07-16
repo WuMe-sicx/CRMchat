@@ -12,9 +12,9 @@ class Table implements RoomInterface
      * @var array
      */
     protected $config = [
-        'room_rows'   => 4096,
+        'room_rows'   => 8192,
         'room_size'   => 2048,
-        'client_rows' => 8192,
+        'client_rows' => 4096,
         'client_size' => 2048,
     ];
 
@@ -54,10 +54,10 @@ class Table implements RoomInterface
     /**
      * Add multiple socket fds to a room.
      *
-     * @param int fd
-     * @param array|string rooms
+     * @param string $fd
+     * @param array|string $roomNames
      */
-    public function add(int $fd, $roomNames)
+    public function add($fd, $roomNames)
     {
         $rooms     = $this->getRooms($fd);
         $roomNames = is_array($roomNames) ? $roomNames : [$roomNames];
@@ -81,10 +81,10 @@ class Table implements RoomInterface
     /**
      * Delete multiple socket fds from a room.
      *
-     * @param int fd
-     * @param array|string rooms
+     * @param string $fd
+     * @param array|string $roomNames
      */
-    public function delete(int $fd, $roomNames = [])
+    public function delete($fd, $roomNames = [])
     {
         $allRooms  = $this->getRooms($fd);
         $roomNames = is_array($roomNames) ? $roomNames : [$roomNames];
@@ -108,7 +108,7 @@ class Table implements RoomInterface
     /**
      * Get all sockets by a room key.
      *
-     * @param string room
+     * @param string $room
      *
      * @return array
      */
@@ -120,18 +120,18 @@ class Table implements RoomInterface
     /**
      * Get all rooms by a fd.
      *
-     * @param int fd
+     * @param string $fd
      *
      * @return array
      */
-    public function getRooms(int $fd)
+    public function getRooms($fd)
     {
         return $this->getValue($fd, RoomInterface::DESCRIPTORS_KEY) ?? [];
     }
 
     /**
      * @param string $room
-     * @param array  $fds
+     * @param array $fds
      *
      * @return $this
      */
@@ -141,12 +141,12 @@ class Table implements RoomInterface
     }
 
     /**
-     * @param int   $fd
+     * @param string $fd
      * @param array $rooms
      *
      * @return $this
      */
-    protected function setRooms(int $fd, array $rooms)
+    protected function setRooms($fd, array $rooms)
     {
         return $this->setValue($fd, $rooms, RoomInterface::DESCRIPTORS_KEY);
     }
@@ -175,7 +175,7 @@ class Table implements RoomInterface
      * Set value to table
      *
      * @param        $key
-     * @param array  $value
+     * @param array $value
      * @param string $table
      *
      * @return $this
@@ -184,7 +184,11 @@ class Table implements RoomInterface
     {
         $this->checkTable($table);
 
-        $this->$table->set($key, ['value' => json_encode($value)]);
+        if (empty($value)) {
+            $this->$table->del($key);
+        } else {
+            $this->$table->set($key, ['value' => json_encode($value)]);
+        }
 
         return $this;
     }
@@ -216,5 +220,39 @@ class Table implements RoomInterface
         if (!property_exists($this, $table) || !$this->$table instanceof SwooleTable) {
             throw new InvalidArgumentException("Invalid table name: `{$table}`.");
         }
+    }
+
+    /**
+     * Clear rooms and clients.
+     */
+    public function clear(?string $nodeId = null, ?int $workerId = null)
+    {
+        $fdPrefix = $this->buildFdPrefix($nodeId, $workerId);
+
+        if ($this->rooms instanceof SwooleTable) {
+            foreach ($this->rooms as $key => $row) {
+                if ($fdPrefix && !str_starts_with($key, $fdPrefix)) {
+                    continue;
+                }
+                $this->rooms->del($key);
+            }
+        }
+
+        if ($this->fds instanceof SwooleTable) {
+            foreach ($this->fds as $key => $row) {
+                if ($fdPrefix && !str_starts_with($key, $fdPrefix)) {
+                    continue;
+                }
+                $this->fds->del($key);
+            }
+        }
+    }
+
+    protected function buildFdPrefix(?string $nodeId, ?int $workerId): string
+    {
+        if ($nodeId === null) {
+            return '';
+        }
+        return $workerId !== null ? "{$nodeId}.{$workerId}." : "{$nodeId}.";
     }
 }

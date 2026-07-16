@@ -75,7 +75,7 @@ class Console
         $this->formatter->setDecorated($decorated);
 
         do {
-            $title = sprintf('  [%s]  ', get_class($e));
+            $title = sprintf('  [%s]  ', $e::class);
 
             $len = $this->stringWidth($title);
 
@@ -120,11 +120,11 @@ class Console
                 ]);
 
                 for ($i = 0, $count = count($trace); $i < $count; ++$i) {
-                    $class    = isset($trace[$i]['class']) ? $trace[$i]['class'] : '';
-                    $type     = isset($trace[$i]['type']) ? $trace[$i]['type'] : '';
+                    $class    = $trace[$i]['class'] ?? '';
+                    $type     = $trace[$i]['type'] ?? '';
                     $function = $trace[$i]['function'];
-                    $file     = isset($trace[$i]['file']) ? $trace[$i]['file'] : 'n/a';
-                    $line     = isset($trace[$i]['line']) ? $trace[$i]['line'] : 'n/a';
+                    $file     = $trace[$i]['file'] ?? 'n/a';
+                    $line     = $trace[$i]['line'] ?? 'n/a';
 
                     $this->write(sprintf(' %s%s%s() at <info>%s:%s</info>', $class, $type, $function, $file, $line), true, Output::OUTPUT_NORMAL, $stderr);
                 }
@@ -214,12 +214,12 @@ class Console
 
     /**
      * 获取终端模式
-     * @return string <width>x<height> 或 null
+     * @return string <width>x<height>
      */
     private function getMode()
     {
         if (!function_exists('proc_open')) {
-            return;
+            return '';
         }
 
         $descriptorspec = [1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
@@ -234,7 +234,8 @@ class Console
                 return $matches[2] . 'x' . $matches[1];
             }
         }
-        return;
+
+        return '';
     }
 
     private function stringWidth(string $string): int

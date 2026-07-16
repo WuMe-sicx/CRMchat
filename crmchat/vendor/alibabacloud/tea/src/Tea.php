@@ -2,6 +2,7 @@
 
 namespace AlibabaCloud\Tea;
 
+use Adbar\Dot;
 use AlibabaCloud\Tea\Exception\TeaError;
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\GuzzleException;
@@ -39,7 +40,7 @@ class Tea
             $request = $request->getPsrRequest();
         }
 
-        $config['http_errors'] = false;
+        $config = self::resolveConfig($config);
 
         $res = self::client()->send(
             $request,
@@ -58,7 +59,7 @@ class Tea
             $request = $request->getPsrRequest();
         }
 
-        $config['http_errors'] = false;
+        $config = self::resolveConfig($config);
 
         return self::client()->sendAsync(
             $request,
@@ -172,7 +173,10 @@ class Tea
     public static function allowRetry(array $runtime, $retryTimes, $now)
     {
         unset($now);
-        if (empty($runtime) || !isset($runtime['maxAttempts'])) {
+        if (!isset($retryTimes) || null === $retryTimes || !\is_numeric($retryTimes)) {
+            return false;
+        }
+        if ($retryTimes > 0 && (empty($runtime) || !isset($runtime['retryable']) || !$runtime['retryable'] || !isset($runtime['maxAttempts']))) {
             return false;
         }
         $maxAttempts = $runtime['maxAttempts'];
@@ -245,12 +249,39 @@ class Tea
             if (null === $i) {
                 continue;
             }
-            if (!\is_array($i)) {
-                throw new \InvalidArgumentException($i);
+            if (\is_array($i)) {
+                $tmp[$n++] = $i;
             }
-            $tmp[$n++] = $i;
         }
 
-        return \call_user_func_array('array_merge', $tmp);
+        if (\count($tmp)) {
+            return \call_user_func_array('array_merge', $tmp);
+        }
+
+        return [];
+    }
+
+    private static function resolveConfig(array $config = [])
+    {
+        $options = new Dot(['http_errors' => false]);
+        if (isset($config['httpProxy']) && !empty($config['httpProxy'])) {
+            $options->set('proxy.http', $config['httpProxy']);
+        }
+        if (isset($config['httpsProxy']) && !empty($config['httpsProxy'])) {
+            $options->set('proxy.https', $config['httpsProxy']);
+        }
+        if (isset($config['noProxy']) && !empty($config['noProxy'])) {
+            $options->set('proxy.no', $config['noProxy']);
+        }
+        if (isset($config['ignoreSSL']) && !empty($config['ignoreSSL'])) {
+            $options->set('verify',!((bool)$config['ignoreSSL']));
+        }
+        // readTimeout&connectTimeout unit is millisecond
+        $read_timeout = isset($config['readTimeout']) && !empty($config['readTimeout']) ? (int) $config['readTimeout'] : 0;
+        $con_timeout  = isset($config['connectTimeout']) && !empty($config['connectTimeout']) ? (int) $config['connectTimeout'] : 0;
+        // timeout unit is second
+        $options->set('timeout', ($read_timeout + $con_timeout) / 1000);
+
+        return $options->all();
     }
 }

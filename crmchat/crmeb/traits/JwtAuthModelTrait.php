@@ -15,6 +15,7 @@ namespace crmeb\traits;
 use Firebase\JWT\BeforeValidException;
 use Firebase\JWT\ExpiredException;
 use Firebase\JWT\JWT;
+use Firebase\JWT\Key;
 use Firebase\JWT\SignatureInvalidException;
 use think\facade\Env;
 use UnexpectedValueException;
@@ -26,6 +27,21 @@ trait JwtAuthModelTrait
      * @param array $params
      * @return array
      */
+    /**
+     * 读取 JWT 签名密钥;php-jwt 7 起 HS256 密钥必须 ≥32 字节(部署要求见 issue #18)。
+     * 安装模板只生成根级 APP_KEY,故 [APP] 段缺失时回退根级,保证全新安装可用;
+     * 显式配置了 [APP] APP_KEY 的环境保持原优先级不变。
+     * @return string
+     */
+    private static function jwtSignKey(): string
+    {
+        $key = Env::get('app.app_key') ?: Env::get('app_key', 'default');
+        if (strlen((string)$key) < 32) {
+            throw new UnexpectedValueException('APP_KEY 未配置或长度不足 32 字节,无法进行 JWT 签名/校验;请在 .env 配置足长 APP_KEY(如 openssl rand -hex 32 生成)');
+        }
+        return $key;
+    }
+
     public function getToken(string $type, array $params = []): array
     {
         $id = $this->{$this->getPk()};
@@ -40,7 +56,7 @@ trait JwtAuthModelTrait
             'exp' => strtotime('+ 3hour'),
         ];
         $params['jti'] = compact('id', 'type');
-        $token = JWT::encode($params, Env::get('app.app_key', 'default'));
+        $token = JWT::encode($params, self::jwtSignKey(), 'HS256');
 
         return compact('token', 'params');
     }
@@ -60,7 +76,7 @@ trait JwtAuthModelTrait
     {
         JWT::$leeway = 60;
 
-        $data = JWT::decode($jwt, Env::get('app.app_key', 'default'), array('HS256'));
+        $data = JWT::decode($jwt, new Key(self::jwtSignKey(), 'HS256'));
 
         $model = new self();
         return [$model->where($model->getPk(), $data->jti->id)->find(), $data->jti->type];

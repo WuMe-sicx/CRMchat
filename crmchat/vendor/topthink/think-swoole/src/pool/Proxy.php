@@ -7,63 +7,47 @@ use RuntimeException;
 use Smf\ConnectionPool\ConnectionPool;
 use Smf\ConnectionPool\Connectors\ConnectorInterface;
 use Swoole\Coroutine;
-use Swoole\Event;
 use think\swoole\coroutine\Context;
 use think\swoole\Pool;
+use Throwable;
+use WeakMap;
 
 abstract class Proxy
 {
-    const KEY_RELEASED = '__released';
 
+    /** @var WeakMap */
+    protected $released;
+
+    /** @var WeakMap */
+    protected $disconnected;
+
+    /** @var ConnectionPool */
     protected $pool;
 
     /**
      * Proxy constructor.
-     * @param Closure $creator
+     * @param Closure|ConnectorInterface $connector
      * @param array $config
      */
-    public function __construct($creator, $config)
+    public function __construct($connector, $config, array $connectionConfig = [])
     {
+        $this->released     = new WeakMap();
+        $this->disconnected = new WeakMap();
+
+        if ($connector instanceof Closure) {
+            $connector = new Connector($connector);
+        }
+
+        if ($connector instanceof Connector) {
+            $connector->setChecker(function ($connection) {
+                return !isset($this->disconnected[$connection]);
+            });
+        }
+
         $this->pool = new ConnectionPool(
             Pool::pullPoolConfig($config),
-            new class($creator) implements ConnectorInterface {
-
-                protected $creator;
-
-                public function __construct($creator)
-                {
-                    $this->creator = $creator;
-                }
-
-                public function connect(array $config)
-                {
-                    return call_user_func($this->creator);
-                }
-
-                public function disconnect($connection)
-                {
-                    //强制回收内存，完成连接释放
-                    Event::defer(function () {
-                        Coroutine::create('gc_collect_cycles');
-                    });
-                }
-
-                public function isConnected($connection): bool
-                {
-                    return true;
-                }
-
-                public function reset($connection, array $config)
-                {
-
-                }
-
-                public function validate($connection): bool
-                {
-                    return true;
-                }
-            },
-            []
+            $connector,
+            $connectionConfig
         );
 
         $this->pool->init();
@@ -74,35 +58,45 @@ abstract class Proxy
         return Context::rememberData('connection.' . spl_object_id($this), function () {
             $connection = $this->pool->borrow();
 
-            $connection->{static::KEY_RELEASED} = false;
+            $this->released[$connection] = false;
 
             Coroutine::defer(function () use ($connection) {
-                //自动归还
-                $connection->{static::KEY_RELEASED} = true;
-                $this->pool->return($connection);
+                //自动释放
+                $this->releaseConnection($connection);
             });
 
             return $connection;
         });
     }
 
+    protected function releaseConnection($connection)
+    {
+        if ($this->released[$connection] ?? false) {
+            return;
+        }
+        $this->released[$connection] = true;
+        $this->pool->return($connection);
+    }
+
     public function release()
     {
         $connection = $this->getPoolConnection();
-        if ($connection->{static::KEY_RELEASED}) {
-            return;
-        }
-        $this->pool->return($connection);
+        $this->releaseConnection($connection);
     }
 
     public function __call($method, $arguments)
     {
         $connection = $this->getPoolConnection();
-        if ($connection->{static::KEY_RELEASED}) {
+        if ($this->released[$connection] ?? false) {
             throw new RuntimeException('Connection already has been released!');
         }
 
-        return $connection->{$method}(...$arguments);
+        try {
+            return $connection->{$method}(...$arguments);
+        } catch (Throwable $e) {
+            $this->disconnected[$connection] = true;
+            throw $e;
+        }
     }
 
 }

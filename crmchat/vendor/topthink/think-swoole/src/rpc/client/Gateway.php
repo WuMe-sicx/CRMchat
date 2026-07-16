@@ -25,18 +25,21 @@ class Gateway
     /** @var ParserInterface */
     protected $parser;
 
+    protected $tries;
+
     /**
      * Gateway constructor.
      * @param Connector|array $connector
      * @param ParserInterface $parser
      */
-    public function __construct($connector, ParserInterface $parser)
+    public function __construct($connector, ParserInterface $parser, $tries = 2)
     {
         if (is_array($connector)) {
             $connector = $this->createDefaultConnector($connector);
         }
         $this->connector = $connector;
         $this->parser    = $parser;
+        $this->tries     = $tries;
     }
 
     protected function encodeData(Protocol $protocol)
@@ -76,18 +79,23 @@ class Gateway
 
     public function call(Protocol $protocol)
     {
-        $result = backoff(function () use ($protocol) {
-            try {
-                return $this->sendAndRecv($this->encodeData($protocol));
-            } catch (RpcResponseException $e) {
-                return $e;
-            }
-        }, 2);
+        if ($this->tries > 1) {
+            $result = backoff(function () use ($protocol) {
+                try {
+                    return $this->sendAndRecv($this->encodeData($protocol));
+                } catch (RpcResponseException $e) {
+                    return $e;
+                }
+            }, $this->tries);
 
-        if ($result instanceof RpcResponseException) {
-            throw $result;
+            if ($result instanceof RpcResponseException) {
+                throw $result;
+            }
+
+            return $result;
+        } else {
+            return $this->sendAndRecv($this->encodeData($protocol));
         }
-        return $result;
     }
 
     public function getServices()
@@ -107,7 +115,7 @@ class Gateway
 
             /**
              *  constructor.
-             * @param [] $config
+             * @param array $config
              */
             public function __construct($config)
             {
@@ -124,11 +132,13 @@ class Gateway
                 if (!$this->isConnected()) {
                     $client = new Client(SWOOLE_SOCK_TCP);
 
-                    $host    = Arr::pull($this->config, 'host');
-                    $port    = Arr::pull($this->config, 'port');
-                    $timeout = Arr::pull($this->config, 'timeout', 5);
+                    $config = $this->config;
 
-                    $client->set($this->config);
+                    $host    = Arr::pull($config, 'host');
+                    $port    = Arr::pull($config, 'port');
+                    $timeout = Arr::pull($config, 'timeout', 5);
+
+                    $client->set($config);
 
                     if (!$client->connect($host, $port, $timeout)) {
                         throw new RpcClientException(

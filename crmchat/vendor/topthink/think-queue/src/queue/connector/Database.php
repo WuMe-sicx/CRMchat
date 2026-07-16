@@ -14,6 +14,7 @@ namespace think\queue\connector;
 use Carbon\Carbon;
 use stdClass;
 use think\Db;
+use think\db\ConnectionInterface;
 use think\db\Query;
 use think\queue\Connector;
 use think\queue\InteractsWithTime;
@@ -47,7 +48,7 @@ class Database extends Connector
      */
     protected $retryAfter = 60;
 
-    public function __construct(Db $db, $table, $default = 'default', $retryAfter = 60)
+    public function __construct(ConnectionInterface $db, $table, $default = 'default', $retryAfter = 60)
     {
         $this->db         = $db;
         $this->table      = $table;
@@ -57,12 +58,15 @@ class Database extends Connector
 
     public static function __make(Db $db, $config)
     {
-        return new self($db, $config['table'], $config['queue'], $config['retry_after'] ?? 60);
+        $connection = $db->connect($config['connection'] ?? null);
+
+        return new self($connection, $config['table'], $config['queue'], $config['retry_after'] ?? 60);
     }
 
     public function size($queue = null)
     {
-        $this->db->name($this->table)
+        return $this->db
+            ->name($this->table)
             ->where('queue', $this->getQueue($queue))
             ->count();
     }
@@ -91,12 +95,12 @@ class Database extends Connector
         return $this->db->name($this->table)->insertAll(collect((array) $jobs)->map(
             function ($job) use ($queue, $data, $availableAt) {
                 return [
-                    'queue'        => $queue,
-                    'attempts'     => 0,
-                    'reserved_at'  => null,
-                    'available_at' => $availableAt,
-                    'created_at'   => $this->currentTime(),
-                    'payload'      => $this->createPayload($job, $data),
+                    'queue'          => $queue,
+                    'attempts'       => 0,
+                    'reserve_time'   => null,
+                    'available_time' => $availableAt,
+                    'create_time'    => $this->currentTime(),
+                    'payload'        => $this->createPayload($job, $data),
                 ];
             }
         )->all());
@@ -105,9 +109,9 @@ class Database extends Connector
     /**
      * 重新发布任务
      *
-     * @param string   $queue
+     * @param string $queue
      * @param StdClass $job
-     * @param int      $delay
+     * @param int $delay
      * @return mixed
      */
     public function release($queue, $job, $delay)
@@ -119,20 +123,20 @@ class Database extends Connector
      * Push a raw payload to the database with a given delay.
      *
      * @param \DateTime|int $delay
-     * @param string|null   $queue
-     * @param string        $payload
-     * @param int           $attempts
+     * @param string|null $queue
+     * @param string $payload
+     * @param int $attempts
      * @return mixed
      */
     protected function pushToDatabase($queue, $payload, $delay = 0, $attempts = 0)
     {
         return $this->db->name($this->table)->insertGetId([
-            'queue'        => $this->getQueue($queue),
-            'attempts'     => $attempts,
-            'reserved_at'  => null,
-            'available_at' => $this->availableAt($delay),
-            'created_at'   => $this->currentTime(),
-            'payload'      => $payload,
+            'queue'          => $this->getQueue($queue),
+            'attempts'       => $attempts,
+            'reserve_time'   => null,
+            'available_time' => $this->availableAt($delay),
+            'create_time'    => $this->currentTime(),
+            'payload'        => $payload,
         ]);
     }
 
@@ -160,20 +164,21 @@ class Database extends Connector
     protected function getNextAvailableJob($queue)
     {
 
-        $job = $this->db->name($this->table)
+        $job = $this->db
+            ->name($this->table)
             ->lock(true)
             ->where('queue', $this->getQueue($queue))
             ->where(function (Query $query) {
                 $query->where(function (Query $query) {
-                    $query->whereNull('reserved_at')
-                        ->where('available_at', '<=', $this->currentTime());
+                    $query->whereNull('reserve_time')
+                          ->where('available_time', '<=', $this->currentTime());
                 });
 
                 //超时任务重试
                 $expiration = Carbon::now()->subSeconds($this->retryAfter)->getTimestamp();
 
                 $query->whereOr(function (Query $query) use ($expiration) {
-                    $query->where('reserved_at', '<=', $expiration);
+                    $query->where('reserve_time', '<=', $expiration);
                 });
             })
             ->order('id', 'asc')
@@ -190,10 +195,13 @@ class Database extends Connector
      */
     protected function markJobAsReserved($job)
     {
-        $this->db->name($this->table)->where('id', $job->id)->update([
-            'reserved_at' => $job->reserved_at = $this->currentTime(),
-            'attempts'    => ++$job->attempts,
-        ]);
+        $this->db
+            ->name($this->table)
+            ->where('id', $job->id)
+            ->update([
+                'reserve_time' => $job->reserve_time = $this->currentTime(),
+                'attempts'     => ++$job->attempts,
+            ]);
 
         return $job;
     }

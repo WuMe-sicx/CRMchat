@@ -50,6 +50,9 @@ class AppService extends Service
     public function boot()
     {
         defined('DS') || define('DS', DIRECTORY_SEPARATOR);
+        // ponytail: TP8 迁移期屏蔽 E_DEPRECATED——历史代码大量动态属性赋值,PHP 8.2 起
+        // 每次赋值触发弃用警告并被框架错误处理转为异常;待 ④期补齐属性声明后移除本行(见 issue)
+        error_reporting(error_reporting() & ~E_DEPRECATED);
     }
 
     /**

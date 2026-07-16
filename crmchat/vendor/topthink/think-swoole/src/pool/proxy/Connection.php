@@ -46,7 +46,7 @@ class Connection extends Proxy implements ConnectionInterface
      */
     public function setDb(DbManager $db)
     {
-        return $this->__call(__FUNCTION__, func_get_args());
+        $this->__call(__FUNCTION__, func_get_args());
     }
 
     /**
@@ -57,7 +57,7 @@ class Connection extends Proxy implements ConnectionInterface
      */
     public function setCache(CacheInterface $cache)
     {
-        return $this->__call(__FUNCTION__, func_get_args());
+        $this->__call(__FUNCTION__, func_get_args());
     }
 
     /**
@@ -118,7 +118,7 @@ class Connection extends Proxy implements ConnectionInterface
      * 批量插入记录
      * @access public
      * @param BaseQuery $query 查询对象
-     * @param mixed $dataSet 数据集
+     * @param array $dataSet 数据集
      * @return integer
      * @throws \Exception
      * @throws \Throwable
@@ -171,7 +171,7 @@ class Connection extends Proxy implements ConnectionInterface
      * @param string $key 索引
      * @return array
      */
-    public function column(BaseQuery $query,string $column, string $key = ''): array
+    public function column(BaseQuery $query, $column, string $key = ''): array
     {
         return $this->__call(__FUNCTION__, func_get_args());
     }
@@ -196,7 +196,7 @@ class Connection extends Proxy implements ConnectionInterface
      */
     public function startTrans()
     {
-        return $this->__call(__FUNCTION__, func_get_args());
+        $this->__call(__FUNCTION__, func_get_args());
     }
 
     /**
@@ -206,7 +206,7 @@ class Connection extends Proxy implements ConnectionInterface
      */
     public function commit()
     {
-        return $this->__call(__FUNCTION__, func_get_args());
+        $this->__call(__FUNCTION__, func_get_args());
     }
 
     /**
@@ -216,7 +216,7 @@ class Connection extends Proxy implements ConnectionInterface
      */
     public function rollback()
     {
-        return $this->__call(__FUNCTION__, func_get_args());
+        $this->__call(__FUNCTION__, func_get_args());
     }
 
     /**
@@ -235,6 +235,16 @@ class Connection extends Proxy implements ConnectionInterface
     }
 
     public function name($name)
+    {
+        return $this->__call(__FUNCTION__, func_get_args());
+    }
+
+    public function getLastInsID(BaseQuery $query, ?string $sequence = null)
+    {
+        return $this->__call(__FUNCTION__, func_get_args());
+    }
+
+    public function getTableFields(string $tableName): array
     {
         return $this->__call(__FUNCTION__, func_get_args());
     }

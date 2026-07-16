@@ -2,16 +2,16 @@
 
 namespace think\swoole\concerns;
 
-use Exception;
+use Swoole\Constant;
+use Swoole\Coroutine;
 use Swoole\Process;
+use Swoole\Process\Pool;
 use Swoole\Runtime;
-use Swoole\Server;
-use Swoole\Server\Task;
 use think\App;
-use think\Event;
-use think\helper\Str;
-use think\swoole\FileWatcher;
-use think\swoole\Job;
+use think\swoole\coroutine\Barrier;
+use think\swoole\Ipc;
+use think\swoole\message\ReloadMessage;
+use think\swoole\Watcher;
 
 /**
  * Trait InteractsWithServer
@@ -22,18 +22,63 @@ trait InteractsWithServer
 {
 
     /**
-     * 启动服务
+     * @var array
      */
-    public function run(): void
+    protected $startFuncMap = [];
+
+    protected $workerId;
+
+    /** @var Pool */
+    protected $pool;
+
+    /** @var Ipc */
+    protected $ipc;
+
+    /**
+     * @var string
+     */
+    protected $nodeId;
+
+    /**
+     * 获取当前节点 ID
+     * 未配置时自动使用 hostname
+     *
+     * @return string
+     */
+    public function getNodeId(): string
     {
-        $this->getServer()->set([
-            'task_enable_coroutine' => true,
-            'send_yield'            => true,
-            'reload_async'          => true,
-            'enable_coroutine'      => true,
-            'max_request'           => 0,
-            'task_max_request'      => 0,
-        ]);
+        if ($this->nodeId === null) {
+            $nodeId       = $this->getConfig('node_id');
+            $this->nodeId = $nodeId ?: gethostname();
+        }
+        return $this->nodeId;
+    }
+
+    public function addBatchWorker(int $workerNum, callable $func, $name = null)
+    {
+        for ($i = 0; $i < $workerNum; $i++) {
+            $this->addWorker($func, $name ? "{$name} #{$i}" : null);
+        }
+        return $this;
+    }
+
+    public function addWorker(callable $func, $name = null): self
+    {
+        $this->startFuncMap[] = [$func, $name];
+        return $this;
+    }
+
+    /**
+     * 启动服务
+     * @param string $envName 环境变量标识
+     */
+    public function start(string $envName): void
+    {
+        $this->setProcessName('manager process');
+
+        //协程配置
+        Coroutine::set($this->getConfig('coroutine', []));
+
         $this->initialize();
         $this->triggerEvent('init');
 
@@ -42,115 +87,85 @@ trait InteractsWithServer
             $this->addHotUpdateProcess();
         }
 
-        $this->getServer()->start();
-    }
+        $workerNum = count($this->startFuncMap);
 
-    /**
-     * 停止服务
-     */
-    public function stop(): void
-    {
-        $this->getServer()->shutdown();
-    }
+        $pool = $this->createPool($workerNum);
 
-    /**
-     * "onStart" listener.
-     */
-    public function onStart()
-    {
-        $this->setProcessName('master process');
+        $pool->on(Constant::EVENT_WORKER_START, function ($pool, $workerId) use ($envName) {
 
-        $this->triggerEvent('start', func_get_args());
-    }
+            Runtime::enableCoroutine();
 
-    /**
-     * The listener of "managerStart" event.
-     *
-     * @return void
-     */
-    public function onManagerStart()
-    {
-        $this->setProcessName('manager process');
-        $this->triggerEvent('managerStart', func_get_args());
-    }
+            $this->pool     = $pool;
+            $this->workerId = $workerId;
 
-    /**
-     * "onWorkerStart" listener.
-     *
-     * @param \Swoole\Http\Server|mixed $server
-     *
-     * @throws Exception
-     */
-    public function onWorkerStart($server)
-    {
-        $this->resumeCoordinator('workerStart', function () use ($server) {
-            Runtime::enableCoroutine(
-                $this->getConfig('coroutine.enable', true),
-                $this->getConfig('coroutine.flags', SWOOLE_HOOK_ALL)
-            );
+            [$func, $name] = $this->startFuncMap[$workerId];
+
+            if ($name) {
+                $this->setProcessName($name);
+            }
 
             $this->clearCache();
+            $this->prepareApplication($envName);
 
-            $this->setProcessName($server->taskworker ? 'task process' : 'worker process');
+            $this->ipc->listenMessage($workerId);
 
-            $this->prepareApplication();
-            $this->bindServer();
-            $this->triggerEvent('workerStart', $this->app);
+            Process::signal(SIGTERM, function () {
+                $this->stopWorker();
+            });
+
+            $this->onEvent('message', function ($message) {
+                if ($message instanceof ReloadMessage) {
+                    $this->stopWorker();
+                }
+            });
+
+            $this->triggerEvent(Constant::EVENT_WORKER_START, $name);
+
+            $func($pool, $workerId);
         });
+
+        $pool->start();
+    }
+
+    protected function stopWorker()
+    {
+        $this->triggerEvent('beforeWorkerStop');
+        $this->pool->getProcess()->exit();
+    }
+
+    public function getWorkerId()
+    {
+        return $this->workerId;
     }
 
     /**
-     * Set onTask listener.
-     *
-     * @param mixed $server
-     * @param Task $task
+     * 获取当前工作进程池对象
+     * @return Pool
      */
-    public function onTask($server, Task $task)
+    public function getPool()
     {
-        $this->runInSandbox(function (Event $event, App $app) use ($task) {
-            if ($task->data instanceof Job) {
-                $task->data->run($app);
-            } else {
-                $event->trigger('swoole.task', $task);
-            }
-        }, $task->id);
+        return $this->pool;
     }
 
-    /**
-     * Set onShutdown listener.
-     */
-    public function onShutdown()
+    public function sendMessage($workerId, $message, ?string $nodeId = null)
     {
-        $this->triggerEvent('shutdown');
+        $this->ipc->sendMessage($workerId, $message, $nodeId);
     }
 
-    protected function bindServer()
+    protected function createPool($workerNum)
     {
-        $this->app->bind(Server::class, $this->getServer());
-        $this->app->bind('swoole.server', Server::class);
+        $this->ipc = $this->container->make(Ipc::class);
+
+        $pool = new Pool($workerNum, $this->ipc->getType(), 0, true);
+
+        $this->ipc->prepare($pool);
+
+        return $pool;
     }
 
-    /**
-     * @return Server
-     */
-    public function getServer()
+    public function runWithBarrier(callable $func, ...$params)
     {
-        return $this->container->make(Server::class);
-    }
-
-    /**
-     * Set swoole server listeners.
-     */
-    protected function setSwooleServerListeners()
-    {
-        foreach ($this->events as $event) {
-            $listener = Str::camel("on_$event");
-            $callback = method_exists($this, $listener) ? [$this, $listener] : function () use ($event) {
-                $this->triggerEvent($event, func_get_args());
-            };
-
-            $this->getServer()->on($event, $callback);
-        }
+        Barrier::run($func, ...$params);
     }
 
     /**
@@ -158,29 +173,21 @@ trait InteractsWithServer
      */
     protected function addHotUpdateProcess()
     {
-        $process = new Process(function () {
-            $watcher = new FileWatcher(
-                $this->getConfig('hot_update.include', []),
-                $this->getConfig('hot_update.exclude', []),
-                $this->getConfig('hot_update.name', [])
-            );
+        //热更新时关闭协程死锁检查
+        Coroutine::set([
+            'enable_deadlock_check' => false,
+        ]);
 
+        $this->addWorker(function () {
+            $watcher = $this->container->make(Watcher::class);
             $watcher->watch(function () {
-                $this->getServer()->reload();
+                foreach ($this->startFuncMap as $workerId => $func) {
+                    if ($workerId != $this->workerId) {
+                        $this->sendMessage($workerId, new ReloadMessage);
+                    }
+                }
             });
-        }, false, 0, true);
-
-        $this->addProcess($process);
-    }
-
-    /**
-     * Add process to http server
-     *
-     * @param Process $process
-     */
-    public function addProcess(Process $process): void
-    {
-        $this->getServer()->addProcess($process);
+        }, 'hot update');
     }
 
     /**
@@ -204,10 +211,9 @@ trait InteractsWithServer
      */
     protected function setProcessName($process)
     {
-        $serverName = 'swoole server';
-        $appName    = $this->container->config->get('app.name', 'ThinkPHP');
+        $appName = $this->container->config->get('app.name', 'ThinkPHP');
 
-        $name = sprintf('%s: %s for %s', $serverName, $process, $appName);
+        $name = sprintf('swoole: %s process for %s', $process, $appName);
 
         @cli_set_process_title($name);
     }

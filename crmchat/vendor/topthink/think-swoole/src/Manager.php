@@ -11,15 +11,15 @@
 
 namespace think\swoole;
 
-use think\swoole\concerns\InteractsWithCoordinator;
 use think\swoole\concerns\InteractsWithHttp;
+use think\swoole\concerns\InteractsWithLock;
 use think\swoole\concerns\InteractsWithPools;
 use think\swoole\concerns\InteractsWithQueue;
-use think\swoole\concerns\InteractsWithRpcServer;
 use think\swoole\concerns\InteractsWithRpcClient;
+use think\swoole\concerns\InteractsWithRpcServer;
 use think\swoole\concerns\InteractsWithServer;
 use think\swoole\concerns\InteractsWithSwooleTable;
-use think\swoole\concerns\InteractsWithWebsocket;
+use think\swoole\concerns\InteractsWithTracing;
 use think\swoole\concerns\WithApplication;
 use think\swoole\concerns\WithContainer;
 
@@ -28,38 +28,17 @@ use think\swoole\concerns\WithContainer;
  */
 class Manager
 {
-    use InteractsWithCoordinator,
-        InteractsWithServer,
+    use InteractsWithServer,
         InteractsWithSwooleTable,
         InteractsWithHttp,
-        InteractsWithWebsocket,
         InteractsWithPools,
         InteractsWithRpcClient,
         InteractsWithRpcServer,
         InteractsWithQueue,
+        InteractsWithTracing,
+        InteractsWithLock,
         WithContainer,
         WithApplication;
-
-    /**
-     * Server events.
-     *
-     * @var array
-     */
-    protected $events = [
-        'start',
-        'shutDown',
-        'workerStart',
-        'workerStop',
-        'workerError',
-        'workerExit',
-        'packet',
-        'task',
-        'finish',
-        'pipeMessage',
-        'managerStart',
-        'managerStop',
-        'request',
-    ];
 
     /**
      * Initialize.
@@ -68,11 +47,12 @@ class Manager
     {
         $this->prepareTables();
         $this->preparePools();
-        $this->prepareWebsocket();
-        $this->setSwooleServerListeners();
+        $this->prepareHttp();
         $this->prepareRpcServer();
         $this->prepareQueue();
         $this->prepareRpcClient();
+        $this->prepareTracing();
+        $this->prepareLock();
     }
 
 }

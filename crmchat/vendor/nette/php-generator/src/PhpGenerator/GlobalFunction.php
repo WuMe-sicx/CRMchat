@@ -1,11 +1,9 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
-
-declare(strict_types=1);
 
 namespace Nette\PhpGenerator;
 
@@ -13,40 +11,30 @@ use Nette;
 
 
 /**
- * Global function.
- *
- * @property string $body
+ * Definition of a global function.
  */
 final class GlobalFunction
 {
-	use Nette\SmartObject;
 	use Traits\FunctionLike;
 	use Traits\NameAware;
 	use Traits\CommentAware;
 	use Traits\AttributeAware;
 
-	public static function from(string $function): self
+	/** @param string|(\Closure(): mixed)  $function */
+	public static function from(string|\Closure $function, bool $withBody = false): self
 	{
-		return (new Factory)->fromFunctionReflection(new \ReflectionFunction($function));
-	}
-
-
-	public static function withBodyFrom(string $function): self
-	{
-		return (new Factory)->fromFunctionReflection(new \ReflectionFunction($function), true);
+		return (new Factory)->fromFunctionReflection(Nette\Utils\Callback::toReflection($function), $withBody);
 	}
 
 
 	public function __toString(): string
 	{
-		try {
-			return (new Printer)->printFunction($this);
-		} catch (\Throwable $e) {
-			if (PHP_VERSION_ID >= 70400) {
-				throw $e;
-			}
-			trigger_error('Exception in ' . __METHOD__ . "(): {$e->getMessage()} in {$e->getFile()}:{$e->getLine()}", E_USER_ERROR);
-			return '';
-		}
+		return (new Printer)->printFunction($this);
+	}
+
+
+	public function __clone(): void
+	{
+		$this->parameters = array_map(fn($param) => clone $param, $this->parameters);
 	}
 }

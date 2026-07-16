@@ -1,11 +1,9 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
-
-declare(strict_types=1);
 
 namespace Nette\PhpGenerator;
 
@@ -15,18 +13,35 @@ namespace Nette\PhpGenerator;
  */
 class Literal
 {
-	/** @var string */
-	private $value;
-
-
-	public function __construct(string $value)
+	/**
+	 * Creates a literal representing the creation of an object using the new operator.
+	 * @param  mixed[]  $args
+	 */
+	public static function new(string $class, array $args = []): self
 	{
-		$this->value = $value;
+		return new self('new ' . $class . '(...?:)', [$args]);
+	}
+
+
+	public function __construct(
+		private readonly string $value,
+		/** @var ?mixed[] */
+		private readonly ?array $args = null,
+	) {
 	}
 
 
 	public function __toString(): string
 	{
-		return $this->value;
+		return $this->formatWith(new Dumper);
+	}
+
+
+	/** @internal */
+	public function formatWith(Dumper $dumper): string
+	{
+		return $this->args === null
+			? $this->value
+			: $dumper->format($this->value, ...$this->args);
 	}
 }

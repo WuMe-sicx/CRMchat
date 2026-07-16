@@ -1,167 +1,279 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\PhpGenerator;
 
 use Nette;
-use PhpParser;
-use PhpParser\Node;
-use PhpParser\ParserFactory;
+use Nette\Utils\Reflection;
+use function array_diff, array_filter, array_key_exists, array_map, count, explode, file_get_contents, implode, is_object, is_subclass_of, method_exists, reset;
+use const PHP_VERSION_ID;
 
 
 /**
- * Creates a representation based on reflection.
+ * Creates a representations based on reflection or source code.
  */
 final class Factory
 {
-	use Nette\SmartObject;
+	/** @var array<string, array<string, string>> */
+	private array $bodyCache = [];
 
-	public function fromClassReflection(\ReflectionClass $from, bool $withBodies = false): ClassType
+	/** @var array<string, Extractor> */
+	private array $extractorCache = [];
+
+
+	/** @param  \ReflectionClass<object>  $from */
+	public function fromClassReflection(
+		\ReflectionClass $from,
+		bool $withBodies = false,
+	): ClassLike
 	{
-		$class = $from->isAnonymous()
-			? new ClassType
-			: new ClassType($from->getShortName(), new PhpNamespace($from->getNamespaceName()));
-		$class->setType($from->isInterface() ? $class::TYPE_INTERFACE : ($from->isTrait() ? $class::TYPE_TRAIT : $class::TYPE_CLASS));
-		$class->setFinal($from->isFinal() && $class->isClass());
-		$class->setAbstract($from->isAbstract() && $class->isClass());
+		if ($withBodies && ($from->isAnonymous() || $from->isInternal() || $from->isInterface())) {
+			throw new Nette\NotSupportedException('The $withBodies parameter cannot be used for anonymous or internal classes or interfaces.');
+		}
 
+		$class = $this->createClassObject($from);
+		$this->setupInheritance($class, $from);
+		$this->populateMembers($class, $from, $withBodies);
+		return $class;
+	}
+
+
+	/** @param \ReflectionClass<object> $from */
+	private function createClassObject(\ReflectionClass &$from): ClassLike
+	{
+		if ($from->isAnonymous()) {
+			return new ClassType;
+		} elseif ($from->isEnum()) {
+			$name = $from->getName();
+			/** @var class-string<\UnitEnum> $name */
+			$from = new \ReflectionEnum($name);
+			$class = new EnumType($from->getName());
+		} elseif ($from->isInterface()) {
+			$class = new InterfaceType($from->getName());
+		} elseif ($from->isTrait()) {
+			$class = new TraitType($from->getName());
+		} else {
+			$class = new ClassType($from->getShortName());
+			$class->setFinal($from->isFinal() && $class->isClass());
+			$class->setAbstract($from->isAbstract() && $class->isClass());
+			$class->setReadOnly(PHP_VERSION_ID >= 80200 && $from->isReadOnly());
+		}
+
+		(new PhpNamespace($from->getNamespaceName()))->add($class);
+		return $class;
+	}
+
+
+	/** @param \ReflectionClass<object> $from */
+	private function setupInheritance(ClassLike $class, \ReflectionClass $from): void
+	{
 		$ifaces = $from->getInterfaceNames();
 		foreach ($ifaces as $iface) {
-			$ifaces = array_filter($ifaces, function (string $item) use ($iface): bool {
-				return !is_subclass_of($iface, $item);
-			});
+			$ifaces = array_filter($ifaces, fn(string $item): bool => !is_subclass_of($iface, $item));
 		}
-		$class->setImplements($ifaces);
+
+		if ($from->isInterface()) {
+			assert($class instanceof InterfaceType);
+			$class->setExtends(array_values($ifaces));
+		} elseif ($ifaces) {
+			assert($class instanceof ClassType || $class instanceof EnumType);
+			$ifaces = array_diff($ifaces, [\BackedEnum::class, \UnitEnum::class]);
+			$class->setImplements(array_values($ifaces));
+		}
 
 		$class->setComment(Helpers::unformatDocComment((string) $from->getDocComment()));
-		$class->setAttributes(self::getAttributes($from));
+		$class->setAttributes($this->formatAttributes($from->getAttributes()));
 		if ($from->getParentClass()) {
+			assert($class instanceof ClassType);
 			$class->setExtends($from->getParentClass()->name);
-			$class->setImplements(array_diff($class->getImplements(), $from->getParentClass()->getInterfaceNames()));
+			$class->setImplements(array_values(array_diff($class->getImplements(), $from->getParentClass()->getInterfaceNames())));
 		}
-		$props = $methods = $consts = [];
-		foreach ($from->getProperties() as $prop) {
-			if ($prop->isDefault()
-				&& $prop->getDeclaringClass()->name === $from->name
-				&& (PHP_VERSION_ID < 80000 || !$prop->isPromoted())
-			) {
-				$props[] = $this->fromPropertyReflection($prop);
-			}
-		}
-		$class->setProperties($props);
+	}
 
-		$bodies = [];
-		foreach ($from->getMethods() as $method) {
-			if ($method->getDeclaringClass()->name === $from->name) {
-				$methods[] = $m = $this->fromMethodReflection($method);
-				if ($withBodies) {
-					$srcMethod = Nette\Utils\Reflection::getMethodDeclaringMethod($method);
-					$srcClass = $srcMethod->getDeclaringClass()->name;
-					$b = $bodies[$srcClass] = $bodies[$srcClass] ?? $this->loadMethodBodies($srcMethod->getDeclaringClass());
-					if (isset($b[$srcMethod->name])) {
-						$m->setBody($b[$srcMethod->name]);
+
+	/** @param \ReflectionClass<object> $from */
+	private function populateMembers(ClassLike $class, \ReflectionClass $from, bool $withBodies): void
+	{
+		// Properties
+		$props = [];
+		foreach ($from->getProperties() as $prop) {
+			$declaringClass = Reflection::getPropertyDeclaringClass($prop);
+
+			if ($prop->isDefault()
+				&& $declaringClass->name === $from->name
+				&& !$prop->isPromoted()
+				&& !$class->isEnum()
+			) {
+				$props[] = $p = $this->fromPropertyReflection($prop);
+				if ($withBodies && ($file = $declaringClass->getFileName())) {
+					$hookBodies ??= $this->getExtractor($file)->extractPropertyHookBodies($declaringClass->name);
+					/** @var array<'set'|'get', array{string, bool}> $propHookBodies */
+					$propHookBodies = $hookBodies[$prop->getName()] ?? [];
+					foreach ($propHookBodies as $hookType => [$body, $short]) {
+						$p->getHook($hookType)?->setBody($body, short: $short);
 					}
 				}
 			}
 		}
+
+		if ($props) {
+			assert($class instanceof ClassType || $class instanceof InterfaceType || $class instanceof TraitType);
+			$class->setProperties($props);
+		}
+
+		// Methods and trait resolutions
+		$methods = $resolutions = [];
+		foreach ($from->getMethods() as $method) {
+			$declaringMethod = Reflection::getMethodDeclaringMethod($method);
+			$declaringClass = $declaringMethod->getDeclaringClass();
+
+			if (
+				$declaringClass->name === $from->name
+				&& (!$from instanceof \ReflectionEnum || !method_exists($from->isBacked() ? \BackedEnum::class : \UnitEnum::class, $method->name))
+			) {
+				$methods[] = $m = $this->fromMethodReflection($method);
+				if ($withBodies && ($file = $declaringClass->getFileName())) {
+					$bodies = &$this->bodyCache[$declaringClass->name];
+					$bodies ??= $this->getExtractor($file)->extractMethodBodies($declaringClass->name);
+					if (isset($bodies[$declaringMethod->name])) {
+						$m->setBody($bodies[$declaringMethod->name]);
+					}
+				}
+			}
+
+			$modifier = $declaringMethod->getModifiers() !== $method->getModifiers()
+				? ' ' . $this->getVisibility($method)->value
+				: null;
+			$alias = $declaringMethod->name !== $method->name ? ' ' . $method->name : '';
+			if ($modifier || $alias) {
+				$resolutions[] = $declaringMethod->name . ' as' . $modifier . $alias;
+			}
+		}
+
+		assert($class instanceof ClassType || $class instanceof InterfaceType || $class instanceof TraitType || $class instanceof EnumType);
 		$class->setMethods($methods);
 
+		// Traits
+		foreach ($from->getTraitNames() as $trait) {
+			assert($class instanceof ClassType || $class instanceof TraitType || $class instanceof EnumType);
+			$trait = $class->addTrait($trait);
+			foreach ($resolutions as $resolution) {
+				$trait->addResolution($resolution);
+			}
+			$resolutions = [];
+		}
+
+		// Constants and enum cases
+		$consts = $cases = [];
 		foreach ($from->getReflectionConstants() as $const) {
-			if ($const->getDeclaringClass()->name === $from->name) {
+			if ($from instanceof \ReflectionEnum && $from->hasCase($const->name)) {
+				$cases[] = $this->fromCaseReflection($const);
+			} elseif ($const->getDeclaringClass()->name === $from->name) {
 				$consts[] = $this->fromConstantReflection($const);
 			}
 		}
-		$class->setConstants($consts);
 
-		return $class;
+		if ($consts) {
+			$class->setConstants($consts);
+		}
+		if ($cases) {
+			assert($class instanceof EnumType);
+			$class->setCases($cases);
+		}
 	}
 
 
 	public function fromMethodReflection(\ReflectionMethod $from): Method
 	{
 		$method = new Method($from->name);
-		$method->setParameters(array_map([$this, 'fromParameterReflection'], $from->getParameters()));
+		$method->setParameters(array_map($this->fromParameterReflection(...), $from->getParameters()));
 		$method->setStatic($from->isStatic());
 		$isInterface = $from->getDeclaringClass()->isInterface();
-		$method->setVisibility(
-			$from->isPrivate()
-				? ClassType::VISIBILITY_PRIVATE
-				: ($from->isProtected() ? ClassType::VISIBILITY_PROTECTED : ($isInterface ? null : ClassType::VISIBILITY_PUBLIC))
-		);
+		$method->setVisibility($isInterface ? null : $this->getVisibility($from));
 		$method->setFinal($from->isFinal());
 		$method->setAbstract($from->isAbstract() && !$isInterface);
-		$method->setBody($from->isAbstract() ? null : '');
 		$method->setReturnReference($from->returnsReference());
 		$method->setVariadic($from->isVariadic());
 		$method->setComment(Helpers::unformatDocComment((string) $from->getDocComment()));
-		$method->setAttributes(self::getAttributes($from));
-		if ($from->getReturnType() instanceof \ReflectionNamedType) {
-			$method->setReturnType($from->getReturnType()->getName());
-			$method->setReturnNullable($from->getReturnType()->allowsNull());
-		} elseif ($from->getReturnType() instanceof \ReflectionUnionType) {
-			$method->setReturnType((string) $from->getReturnType());
-		}
+		$method->setAttributes($this->formatAttributes($from->getAttributes()));
+		$method->setReturnType((string) $from->getReturnType());
+
 		return $method;
 	}
 
 
-	/** @return GlobalFunction|Closure */
-	public function fromFunctionReflection(\ReflectionFunction $from, bool $withBody = false)
+	public function fromFunctionReflection(\ReflectionFunction $from, bool $withBody = false): GlobalFunction|Closure
 	{
 		$function = $from->isClosure() ? new Closure : new GlobalFunction($from->name);
-		$function->setParameters(array_map([$this, 'fromParameterReflection'], $from->getParameters()));
+		$function->setParameters(array_map($this->fromParameterReflection(...), $from->getParameters()));
 		$function->setReturnReference($from->returnsReference());
 		$function->setVariadic($from->isVariadic());
 		if (!$from->isClosure()) {
+			assert($function instanceof GlobalFunction);
 			$function->setComment(Helpers::unformatDocComment((string) $from->getDocComment()));
 		}
-		$function->setAttributes(self::getAttributes($from));
-		if ($from->getReturnType() instanceof \ReflectionNamedType) {
-			$function->setReturnType($from->getReturnType()->getName());
-			$function->setReturnNullable($from->getReturnType()->allowsNull());
-		} elseif ($from->getReturnType() instanceof \ReflectionUnionType) {
-			$function->setReturnType((string) $from->getReturnType());
+
+		$function->setAttributes($this->formatAttributes($from->getAttributes()));
+		$function->setReturnType((string) $from->getReturnType());
+
+		if ($withBody) {
+			if ($from->isClosure() || $from->isInternal() || !($file = $from->getFileName())) {
+				throw new Nette\NotSupportedException('The $withBody parameter cannot be used for closures or internal functions.');
+			}
+
+			$function->setBody($this->getExtractor($file)->extractFunctionBody($from->name));
 		}
-		$function->setBody($withBody ? $this->loadFunctionBody($from) : '');
+
 		return $function;
 	}
 
 
-	/** @return Method|GlobalFunction|Closure */
-	public function fromCallable(callable $from)
+	/** @param callable(): mixed  $from */
+	public function fromCallable(callable $from): Method|GlobalFunction|Closure
 	{
 		$ref = Nette\Utils\Callback::toReflection($from);
 		return $ref instanceof \ReflectionMethod
-			? self::fromMethodReflection($ref)
-			: self::fromFunctionReflection($ref);
+			? $this->fromMethodReflection($ref)
+			: $this->fromFunctionReflection($ref);
 	}
 
 
 	public function fromParameterReflection(\ReflectionParameter $from): Parameter
 	{
-		$param = PHP_VERSION_ID >= 80000 && $from->isPromoted()
-			? new PromotedParameter($from->name)
-			: new Parameter($from->name);
+		if ($from->isPromoted()) {
+			$property = $from->getDeclaringClass()?->getProperty($from->name);
+			\assert($property instanceof \ReflectionProperty);
+			$param = (new PromotedParameter($from->name))
+				->setVisibility($this->getVisibility($property))
+				->setReadOnly($property->isReadOnly())
+				->setFinal(PHP_VERSION_ID >= 80500 && $property->isFinal() && !$property->isPrivateSet());
+			$this->addHooks($property, $param);
+		} else {
+			$param = new Parameter($from->name);
+		}
 		$param->setReference($from->isPassedByReference());
-		if ($from->getType() instanceof \ReflectionNamedType) {
-			$param->setType($from->getType()->getName());
-			$param->setNullable($from->getType()->allowsNull());
-		} elseif ($from->getType() instanceof \ReflectionUnionType) {
-			$param->setType((string) $from->getType());
-		}
+		$param->setType((string) $from->getType());
+
 		if ($from->isDefaultValueAvailable()) {
-			$param->setDefaultValue($from->isDefaultValueConstant()
-				? new Literal($from->getDefaultValueConstantName())
-				: $from->getDefaultValue());
-			$param->setNullable($param->isNullable() && $param->getDefaultValue() !== null);
+			if ($from->isDefaultValueConstant()) {
+				$parts = explode('::', $from->getDefaultValueConstantName() ?? '');
+				if (count($parts) > 1) {
+					$parts[0] = Helpers::tagName($parts[0]);
+				}
+
+				$param->setDefaultValue(new Literal(implode('::', $parts)));
+			} elseif (is_object($from->getDefaultValue())) {
+				$param->setDefaultValue($this->fromObject($from->getDefaultValue()));
+			} else {
+				$param->setDefaultValue($from->getDefaultValue());
+			}
 		}
-		$param->setAttributes(self::getAttributes($from));
+
+		$param->setAttributes($this->formatAttributes($from->getAttributes()));
 		return $param;
 	}
 
@@ -170,13 +282,20 @@ final class Factory
 	{
 		$const = new Constant($from->name);
 		$const->setValue($from->getValue());
-		$const->setVisibility(
-			$from->isPrivate()
-				? ClassType::VISIBILITY_PRIVATE
-				: ($from->isProtected() ? ClassType::VISIBILITY_PROTECTED : ClassType::VISIBILITY_PUBLIC)
-		);
+		$const->setVisibility($this->getVisibility($from));
+		$const->setFinal($from->isFinal());
 		$const->setComment(Helpers::unformatDocComment((string) $from->getDocComment()));
-		$const->setAttributes(self::getAttributes($from));
+		$const->setAttributes($this->formatAttributes($from->getAttributes()));
+		return $const;
+	}
+
+
+	public function fromCaseReflection(\ReflectionClassConstant $from): EnumCase
+	{
+		$const = new EnumCase($from->name);
+		$const->setValue($from->getValue()->value ?? null);
+		$const->setComment(Helpers::unformatDocComment((string) $from->getDocComment()));
+		$const->setAttributes($this->formatAttributes($from->getAttributes()));
 		return $const;
 	}
 
@@ -187,179 +306,113 @@ final class Factory
 		$prop = new Property($from->name);
 		$prop->setValue($defaults[$prop->getName()] ?? null);
 		$prop->setStatic($from->isStatic());
-		$prop->setVisibility(
-			$from->isPrivate()
-				? ClassType::VISIBILITY_PRIVATE
-				: ($from->isProtected() ? ClassType::VISIBILITY_PROTECTED : ClassType::VISIBILITY_PUBLIC)
-		);
-		if (PHP_VERSION_ID >= 70400) {
-			if ($from->getType() instanceof \ReflectionNamedType) {
-				$prop->setType($from->getType()->getName());
-				$prop->setNullable($from->getType()->allowsNull());
-			} elseif ($from->getType() instanceof \ReflectionUnionType) {
-				$prop->setType((string) $from->getType());
-			}
-			$prop->setInitialized($from->hasType() && array_key_exists($prop->getName(), $defaults));
-		} else {
-			$prop->setInitialized(false);
-		}
+		$prop->setVisibility($this->getVisibility($from));
+		$prop->setType((string) $from->getType());
+		$prop->setInitialized($from->hasType() && array_key_exists($prop->getName(), $defaults));
+		$prop->setReadOnly($from->isReadOnly());
 		$prop->setComment(Helpers::unformatDocComment((string) $from->getDocComment()));
-		$prop->setAttributes(self::getAttributes($from));
+		$prop->setAttributes($this->formatAttributes($from->getAttributes()));
+
+		if (PHP_VERSION_ID >= 80400) {
+			$this->addHooks($from, $prop);
+			$isInterface = $from->getDeclaringClass()->isInterface();
+			$prop->setFinal($from->isFinal() && !$prop->isPrivate(PropertyAccessMode::Set));
+			$prop->setAbstract($from->isAbstract() && !$isInterface);
+		}
 		return $prop;
 	}
 
 
-	private function loadMethodBodies(\ReflectionClass $from): array
+	private function addHooks(\ReflectionProperty $from, Property|PromotedParameter $prop): void
 	{
-		if ($from->isAnonymous()) {
-			throw new Nette\NotSupportedException('Anonymous classes are not supported.');
+		if (PHP_VERSION_ID < 80400) {
+			return;
 		}
 
-		[$code, $stmts] = $this->parse($from);
-		$nodeFinder = new PhpParser\NodeFinder;
-		$class = $nodeFinder->findFirst($stmts, function (Node $node) use ($from) {
-			return ($node instanceof Node\Stmt\Class_ || $node instanceof Node\Stmt\Trait_) && $node->namespacedName->toString() === $from->name;
-		});
+		$getV = $this->getVisibility($from);
+		$setV = $from->isPrivateSet()
+			? Visibility::Private
+			: ($from->isProtectedSet() ? Visibility::Protected : $getV);
+		$defaultSetV = $from->isReadOnly() && $getV !== Visibility::Private
+			? Visibility::Protected
+			: $getV;
+		if ($setV !== $defaultSetV) {
+			$prop->setVisibility($getV === Visibility::Public ? null : $getV, $setV);
+		}
 
-		$bodies = [];
-		foreach ($nodeFinder->findInstanceOf($class, Node\Stmt\ClassMethod::class) as $method) {
-			/** @var Node\Stmt\ClassMethod $method */
-			if ($method->stmts) {
-				$body = $this->extractBody($nodeFinder, $code, $method->stmts);
-				$bodies[$method->name->toString()] = Helpers::unindent($body, 2);
+		/** @var 'set'|'get' $type */
+		foreach ($from->getHooks() as $type => $hook) {
+			$params = $hook->getParameters();
+			if (
+				count($params) === 1
+				&& $params[0]->getName() === 'value'
+				&& $params[0]->getType() == $from->getType() // intentionally ==
+			) {
+				$params = [];
 			}
+			$prop->addHook($type)
+				->setParameters(array_map($this->fromParameterReflection(...), $params))
+				->setAbstract($hook->isAbstract())
+				->setFinal($hook->isFinal())
+				->setReturnReference($hook->returnsReference())
+				->setComment(Helpers::unformatDocComment((string) $hook->getDocComment()))
+				->setAttributes($this->formatAttributes($hook->getAttributes()));
 		}
-		return $bodies;
 	}
 
 
-	private function loadFunctionBody(\ReflectionFunction $from): string
+	public function fromObject(object $obj): Literal
 	{
-		if ($from->isClosure()) {
-			throw new Nette\NotSupportedException('Closures are not supported.');
-		}
+		return new Literal('new \\' . $obj::class . '(/* unknown */)');
+	}
 
-		[$code, $stmts] = $this->parse($from);
 
-		$nodeFinder = new PhpParser\NodeFinder;
-		/** @var Node\Stmt\Function_ $function */
-		$function = $nodeFinder->findFirst($stmts, function (Node $node) use ($from) {
-			return $node instanceof Node\Stmt\Function_ && $node->namespacedName->toString() === $from->name;
-		});
+	public function fromClassCode(string $code): ClassLike
+	{
+		$classes = $this->fromCode($code)->getClasses();
+		return reset($classes) ?: throw new Nette\InvalidStateException('The code does not contain any class.');
+	}
 
-		$body = $this->extractBody($nodeFinder, $code, $function->stmts);
-		return Helpers::unindent($body, 1);
+
+	public function fromCode(string $code): PhpFile
+	{
+		$reader = new Extractor($code);
+		return $reader->extractAll();
 	}
 
 
 	/**
-	 * @param  Node[]  $statements
+	 * @param  list<\ReflectionAttribute<object>>  $attrs
+	 * @return list<Attribute>
 	 */
-	private function extractBody(PhpParser\NodeFinder $nodeFinder, string $originalCode, array $statements): string
+	private function formatAttributes(array $attrs): array
 	{
-		$start = $statements[0]->getAttribute('startFilePos');
-		$body = substr($originalCode, $start, end($statements)->getAttribute('endFilePos') - $start + 1);
-
-		$replacements = [];
-		// name-nodes => resolved fully-qualified name
-		foreach ($nodeFinder->findInstanceOf($statements, Node\Name::class) as $node) {
-			if ($node->hasAttribute('resolvedName')
-				&& $node->getAttribute('resolvedName') instanceof Node\Name\FullyQualified
-			) {
-				$replacements[] = [
-					$node->getStartFilePos(),
-					$node->getEndFilePos(),
-					$node->getAttribute('resolvedName')->toCodeString(),
-				];
-			}
-		}
-
-		// multi-line strings => singleline
-		foreach (array_merge(
-			$nodeFinder->findInstanceOf($statements, Node\Scalar\String_::class),
-			$nodeFinder->findInstanceOf($statements, Node\Scalar\EncapsedStringPart::class)
-		) as $node) {
-			/** @var Node\Scalar\String_|Node\Scalar\EncapsedStringPart $node */
-			$token = substr($body, $node->getStartFilePos() - $start, $node->getEndFilePos() - $node->getStartFilePos() + 1);
-			if (strpos($token, "\n") !== false) {
-				$quote = $node instanceof Node\Scalar\String_ ? '"' : '';
-				$replacements[] = [
-					$node->getStartFilePos(),
-					$node->getEndFilePos(),
-					$quote . addcslashes($node->value, "\x00..\x1F") . $quote,
-				];
-			}
-		}
-
-		// HEREDOC => "string"
-		foreach ($nodeFinder->findInstanceOf($statements, Node\Scalar\Encapsed::class) as $node) {
-			/** @var Node\Scalar\Encapsed $node */
-			if ($node->getAttribute('kind') === Node\Scalar\String_::KIND_HEREDOC) {
-				$replacements[] = [
-					$node->getStartFilePos(),
-					$node->parts[0]->getStartFilePos() - 1,
-					'"',
-				];
-				$replacements[] = [
-					end($node->parts)->getEndFilePos() + 1,
-					$node->getEndFilePos(),
-					'"',
-				];
-			}
-		}
-
-		//sort collected resolved names by position in file
-		usort($replacements, function ($a, $b) {
-			return $a[0] <=> $b[0];
-		});
-		$correctiveOffset = -$start;
-		//replace changes body length so we need correct offset
-		foreach ($replacements as [$startPos, $endPos, $replacement]) {
-			$replacingStringLength = $endPos - $startPos + 1;
-			$body = substr_replace(
-				$body,
-				$replacement,
-				$correctiveOffset + $startPos,
-				$replacingStringLength
-			);
-			$correctiveOffset += strlen($replacement) - $replacingStringLength;
-		}
-		return $body;
-	}
-
-
-	private function parse($from): array
-	{
-		$file = $from->getFileName();
-		if (!class_exists(ParserFactory::class)) {
-			throw new Nette\NotSupportedException("PHP-Parser is required to load method bodies, install package 'nikic/php-parser'.");
-		} elseif (!$file) {
-			throw new Nette\InvalidStateException("Source code of $from->name not found.");
-		}
-
-		$lexer = new PhpParser\Lexer(['usedAttributes' => ['startFilePos', 'endFilePos']]);
-		$parser = (new ParserFactory)->create(ParserFactory::ONLY_PHP7, $lexer);
-		$code = file_get_contents($file);
-		$code = str_replace("\r\n", "\n", $code);
-		$stmts = $parser->parse($code);
-
-		$traverser = new PhpParser\NodeTraverser;
-		$traverser->addVisitor(new PhpParser\NodeVisitor\NameResolver(null, ['replaceNodes' => false]));
-		$stmts = $traverser->traverse($stmts);
-
-		return [$code, $stmts];
-	}
-
-
-	private function getAttributes($from): array
-	{
-		if (PHP_VERSION_ID < 80000) {
-			return [];
-		}
 		$res = [];
-		foreach ($from->getAttributes() as $attr) {
-			$res[] = new Attribute($attr->getName(), $attr->getArguments());
+		foreach ($attrs as $attr) {
+			$args = $attr->getArguments();
+			foreach ($args as &$arg) {
+				if (is_object($arg)) {
+					$arg = $this->fromObject($arg);
+				}
+			}
+			$res[] = new Attribute($attr->getName(), $args);
 		}
 		return $res;
+	}
+
+
+	private function getVisibility(\ReflectionProperty|\ReflectionMethod|\ReflectionClassConstant $from): Visibility
+	{
+		return $from->isPrivate()
+			? Visibility::Private
+			: ($from->isProtected() ? Visibility::Protected : Visibility::Public);
+	}
+
+
+	private function getExtractor(string $file): Extractor
+	{
+		$cache = &$this->extractorCache[$file];
+		$cache ??= new Extractor(file_get_contents($file) ?: throw new Nette\InvalidStateException("Unable to read file '$file'."));
+		return $cache;
 	}
 }

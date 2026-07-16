@@ -75,6 +75,11 @@ class ExceptionHandle extends Handle
             'trace'    => $e->getTrace(),
             'previous' => $e->getPrevious(),
         ] : [];
+        // 迁移期冻结例外(issue #20):debug trace 含非 UTF-8 二进制或闭包时 json_encode
+        // 失败会导致空 body,此处仅对 debug 附加数据做可序列化清洗,生产(debug=false)不受影响
+        if ($massageData) {
+            $massageData = json_decode(json_encode($massageData, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR), true) ?: ['message' => $e->getMessage()];
+        }
 
         // 添加自定义异常处理机制
         if ($e instanceof DbException) {

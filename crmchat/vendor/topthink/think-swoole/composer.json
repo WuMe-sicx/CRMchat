@@ -9,20 +9,22 @@
         }
     ],
     "require": {
-        "php": ">7.1",
+        "php": "^8.0",
         "ext-json": "*",
-        "ext-swoole": ">=4.4.8",
-        "nette/php-generator": "^3.2",
-        "open-smf/connection-pool": "~1.0",
+        "ext-swoole": "^4.0|^5.0|^6.0",
+        "topthink/framework": "^6.0|^8.0",
+        "nette/php-generator": "^4.0",
+        "open-smf/connection-pool": ">=1.0",
         "stechstudio/backoff": "^1.2",
-        "swoole/ide-helper": "^4.3",
-        "symfony/finder": "^4.3.2|^5.1",
-        "topthink/framework": "^6.0"
+        "symfony/finder": ">=4.3",
+        "symfony/process": ">=4.2",
+        "swoole/ide-helper": "^5.0|^6.0"
     },
     "require-dev": {
-        "symfony/var-dumper": "^4.3|^5.1",
         "topthink/think-tracing": "^1.0",
-        "topthink/think-queue": "^3.0"
+        "topthink/think-queue": "^3.0",
+        "phpstan/phpstan": "^2.0",
+        "pestphp/pest": "^3.7"
     },
     "autoload": {
         "psr-4": {
@@ -31,6 +33,11 @@
         "files": [
             "src/helpers.php"
         ]
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "app\\": "tests/stub/app"
+        }
     },
     "extra": {
         "think": {
@@ -47,8 +54,15 @@
         "sort-packages": true,
         "platform-check": false,
         "platform": {
-            "ext-swoole": "4.4.8",
+            "ext-swoole": "5.0.0",
             "ext-fileinfo": "1.0.4"
+        },
+        "allow-plugins": {
+            "pestphp/pest-plugin": true
         }
+    },
+    "scripts": {
+        "analyze": "phpstan --memory-limit=1G",
+        "test": "pest --colors=always"
     }
 }

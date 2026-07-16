@@ -28,23 +28,23 @@ interface RoomInterface
     /**
      * Add multiple socket fds to a room.
      *
-     * @param int fd
-     * @param array|string rooms
+     * @param string $fd
+     * @param array|string $roomNames
      */
-    public function add(int $fd, $rooms);
+    public function add($fd, $roomNames);
 
     /**
      * Delete multiple socket fds from a room.
      *
-     * @param int fd
-     * @param array|string rooms
+     * @param string $fd
+     * @param array|string $roomNames
      */
-    public function delete(int $fd, $rooms);
+    public function delete($fd, $roomNames);
 
     /**
      * Get all sockets by a room key.
      *
-     * @param string room
+     * @param string $room
      *
      * @return array
      */
@@ -53,9 +53,18 @@ interface RoomInterface
     /**
      * Get all rooms by a fd.
      *
-     * @param int fd
+     * @param string $fd
      *
      * @return array
      */
-    public function getRooms(int $fd);
+    public function getRooms($fd);
+
+    /**
+     * Clear rooms and clients.
+     *
+     * @param string|null $nodeId  指定节点ID时只清理该节点的连接
+     * @param int|null    $workerId 指定workerID时只清理该worker的连接
+     * @return void
+     */
+    public function clear(?string $nodeId = null, ?int $workerId = null);
 }

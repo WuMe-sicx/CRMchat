@@ -1,46 +1,43 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\PhpGenerator;
 
 use Nette;
+use function addcslashes, array_keys, array_shift, count, dechex, get_mangled_object_vars, implode, in_array, is_array, is_int, is_object, is_resource, is_string, ltrim, method_exists, ord, preg_match, preg_replace, preg_replace_callback, preg_split, range, serialize, str_contains, str_pad, str_repeat, str_replace, strlen, strrpos, strtoupper, substr, trim, unserialize, var_export;
+use const PREG_SPLIT_DELIM_CAPTURE, STR_PAD_LEFT;
 
 
 /**
- * PHP code generator utils.
+ * Generates a PHP representation of a variable.
  */
 final class Dumper
 {
-	private const INDENT_LENGTH = 4;
+	private const IndentLength = 4;
 
-	/** @var int */
-	public $maxDepth = 50;
-
-	/** @var int */
-	public $wrapLength = 120;
+	public int $maxDepth = 50;
+	public int $wrapLength = 120;
+	public string $indentation = "\t";
+	public bool $customObjects = true;
 
 
 	/**
 	 * Returns a PHP representation of a variable.
 	 */
-	public function dump($var, int $column = 0): string
+	public function dump(mixed $var, int $column = 0): string
 	{
 		return $this->dumpVar($var, [], 0, $column);
 	}
 
 
-	private function dumpVar(&$var, array $parents = [], int $level = 0, int $column = 0): string
+	/** @param  array<mixed[]|object>  $parents */
+	private function dumpVar(mixed $var, array $parents = [], int $level = 0, int $column = 0): string
 	{
-		if ($var instanceof Literal) {
-			return ltrim(Nette\Utils\Strings::indent(trim((string) $var), $level), "\t");
-
-		} elseif ($var === null) {
+		if ($var === null) {
 			return 'null';
 
 		} elseif (is_string($var)) {
@@ -49,135 +46,184 @@ final class Dumper
 		} elseif (is_array($var)) {
 			return $this->dumpArray($var, $parents, $level, $column);
 
+		} elseif ($var instanceof Literal) {
+			return $this->dumpLiteral($var, $level);
+
 		} elseif (is_object($var)) {
-			return $this->dumpObject($var, $parents, $level);
+			return $this->dumpObject($var, $parents, $level, $column);
 
 		} elseif (is_resource($var)) {
-			throw new Nette\InvalidArgumentException('Cannot dump resource.');
+			throw new Nette\InvalidStateException('Cannot dump value of type resource.');
 
 		} else {
-			return var_export($var, true);
+			return var_export($var, return: true);
 		}
 	}
 
 
-	private function dumpString(string $var): string
+	private function dumpString(string $s): string
 	{
-		if (preg_match('#[^\x09\x20-\x7E\xA0-\x{10FFFF}]#u', $var) || preg_last_error()) {
-			static $table;
-			if ($table === null) {
-				foreach (array_merge(range("\x00", "\x1F"), range("\x7F", "\xFF")) as $ch) {
-					$table[$ch] = '\x' . str_pad(dechex(ord($ch)), 2, '0', STR_PAD_LEFT);
-				}
-				$table['\\'] = '\\\\';
-				$table["\r"] = '\r';
-				$table["\n"] = '\n';
-				$table["\t"] = '\t';
-				$table['$'] = '\$';
-				$table['"'] = '\"';
-			}
-			return '"' . strtr($var, $table) . '"';
-		}
+		$special = [
+			"\r" => '\r',
+			"\n" => '\n',
+			"\t" => '\t',
+			"\e" => '\e',
+			'\\' => '\\\\',
+		];
 
-		return "'" . preg_replace('#\'|\\\\(?=[\'\\\\]|$)#D', '\\\\$0', $var) . "'";
+		$utf8 = preg_match('##u', $s);
+		$escaped = preg_replace_callback(
+			$utf8 ? '#[\p{C}\\\]#u' : '#[\x00-\x1F\x7F-\xFF\\\]#',
+			fn($m) => $special[$m[0]] ?? (strlen($m[0]) === 1
+					? '\x' . str_pad(strtoupper(dechex(ord($m[0]))), 2, '0', STR_PAD_LEFT)
+					: '\u{' . strtoupper(ltrim(dechex(self::utf8Ord($m[0])), '0')) . '}'),
+			$s,
+		);
+		return $s === str_replace('\\\\', '\\', $escaped)
+			? "'" . preg_replace('#\'|\\\(?=[\'\\\]|$)#D', '\\\$0', $s) . "'"
+			: '"' . addcslashes($escaped, '"$') . '"';
 	}
 
 
-	private function dumpArray(array &$var, array $parents, int $level, int $column): string
+	private static function utf8Ord(string $c): int
+	{
+		$ord0 = ord($c[0]);
+		return match (true) {
+			$ord0 < 0x80 => $ord0,
+			$ord0 < 0xE0 => ($ord0 << 6) + ord($c[1]) - 0x3080,
+			$ord0 < 0xF0 => ($ord0 << 12) + (ord($c[1]) << 6) + ord($c[2]) - 0xE2080,
+			default => ($ord0 << 18) + (ord($c[1]) << 12) + (ord($c[2]) << 6) + ord($c[3]) - 0x3C82080,
+		};
+	}
+
+
+	/**
+	 * @param  mixed[]  $var
+	 * @param  array<mixed[]|object>  $parents
+	 */
+	private function dumpArray(array $var, array $parents, int $level, int $column): string
 	{
 		if (empty($var)) {
 			return '[]';
 
-		} elseif ($level > $this->maxDepth || in_array($var, $parents ?? [], true)) {
-			throw new Nette\InvalidArgumentException('Nesting level too deep or recursive dependency.');
+		} elseif ($level > $this->maxDepth || in_array($var, $parents, strict: true)) {
+			throw new Nette\InvalidStateException('Nesting level too deep or recursive dependency.');
 		}
 
-		$space = str_repeat("\t", $level);
-		$outInline = '';
-		$outWrapped = "\n$space";
 		$parents[] = $var;
-		$counter = 0;
-		$hideKeys = is_int(($tmp = array_keys($var))[0]) && $tmp === range($tmp[0], $tmp[0] + count($var) - 1);
+		$hideKeys = is_int(($keys = array_keys($var))[0]) && $keys === range($keys[0], $keys[0] + count($var) - 1);
+		$pairs = [];
 
-		foreach ($var as $k => &$v) {
-			$keyPart = $hideKeys && $k === $counter
+		foreach ($var as $k => $v) {
+			$keyPart = $hideKeys && ($k !== $keys[0] || $k === 0)
 				? ''
 				: $this->dumpVar($k) . ' => ';
-			$counter = is_int($k) ? max($k + 1, $counter) : $counter;
-			$outInline .= ($outInline === '' ? '' : ', ') . $keyPart;
-			$outInline .= $this->dumpVar($v, $parents, 0, $column + strlen($outInline));
-			$outWrapped .= "\t"
-				. $keyPart
-				. $this->dumpVar($v, $parents, $level + 1, strlen($keyPart))
-				. ",\n$space";
+			$pairs[] = $keyPart . $this->dumpVar($v, $parents, $level + 1, strlen($keyPart) + 1); // 1 = comma after item
 		}
 
-		array_pop($parents);
-		$wrap = strpos($outInline, "\n") !== false || $level * self::INDENT_LENGTH + $column + strlen($outInline) + 3 > $this->wrapLength; // 3 = [],
-		return '[' . ($wrap ? $outWrapped : $outInline) . ']';
+		$line = '[' . implode(', ', $pairs) . ']';
+		$space = str_repeat($this->indentation, $level);
+		return !str_contains($line, "\n") && $level * self::IndentLength + $column + strlen($line) <= $this->wrapLength
+			? $line
+			: "[\n$space" . $this->indentation . implode(",\n$space" . $this->indentation, $pairs) . ",\n$space]";
 	}
 
 
-	private function dumpObject(&$var, array $parents, int $level): string
+	/** @param  array<mixed[]|object>  $parents */
+	private function dumpObject(object $var, array $parents, int $level, int $column): string
 	{
-		if ($var instanceof \Serializable) {
-			return 'unserialize(' . $this->dumpString(serialize($var)) . ')';
+		if ($level > $this->maxDepth || in_array($var, $parents, strict: true)) {
+			throw new Nette\InvalidStateException('Nesting level too deep or recursive dependency.');
+		} elseif ((new \ReflectionObject($var))->isAnonymous()) {
+			throw new Nette\InvalidStateException('Cannot dump an instance of an anonymous class.');
+		}
+
+		$class = $var::class;
+		$parents[] = $var;
+
+		if ($class === \stdClass::class) {
+			$var = (array) $var;
+			return '(object) ' . $this->dumpArray($var, $parents, $level, $column + 10);
+
+		} elseif ($class === \DateTime::class || $class === \DateTimeImmutable::class) {
+			assert($var instanceof \DateTimeInterface);
+			return $this->format(
+				"new \\$class(?, new \\DateTimeZone(?))",
+				$var->format('Y-m-d H:i:s.u'),
+				$var->getTimezone()->getName(),
+			);
+
+		} elseif ($var instanceof \UnitEnum) {
+			return '\\' . $var::class . '::' . $var->name;
 
 		} elseif ($var instanceof \Closure) {
-			throw new Nette\InvalidArgumentException('Cannot dump closure.');
+			$inner = Nette\Utils\Callback::unwrap($var);
+			if (is_callable($inner) && Nette\Utils\Callback::isStatic($inner)) {
+				return implode('::', (array) $inner) . '(...)';
+			}
+
+			throw new Nette\InvalidStateException('Cannot dump object of type Closure.');
+
+		} elseif ($this->customObjects) {
+			return $this->dumpCustomObject($var, $parents, $level);
+
+		} else {
+			throw new Nette\InvalidStateException("Cannot dump object of type $class.");
 		}
+	}
 
-		$class = get_class($var);
-		if ((new \ReflectionObject($var))->isAnonymous()) {
-			throw new Nette\InvalidArgumentException('Cannot dump anonymous class.');
 
-		} elseif (in_array($class, [\DateTime::class, \DateTimeImmutable::class], true)) {
-			return $this->format("new \\$class(?, new \\DateTimeZone(?))", $var->format('Y-m-d H:i:s.u'), $var->getTimeZone()->getName());
-		}
-
-		$arr = (array) $var;
-		$space = str_repeat("\t", $level);
-
-		if ($level > $this->maxDepth || in_array($var, $parents ?? [], true)) {
-			throw new Nette\InvalidArgumentException('Nesting level too deep or recursive dependency.');
-		}
-
+	/** @param  array<mixed[]|object>  $parents */
+	private function dumpCustomObject(object $var, array $parents, int $level): string
+	{
+		$class = $var::class;
+		$space = str_repeat($this->indentation, $level);
 		$out = "\n";
-		$parents[] = $var;
-		if (method_exists($var, '__sleep')) {
-			foreach ($var->__sleep() as $v) {
-				$props[$v] = $props["\x00*\x00$v"] = $props["\x00$class\x00$v"] = true;
+
+		if (method_exists($var, '__serialize')) {
+			$arr = $var->__serialize();
+		} else {
+			$arr = (array) $var;
+			if (method_exists($var, '__sleep')) {
+				foreach ($var->__sleep() as $v) {
+					$props[$v] = $props["\x00*\x00$v"] = $props["\x00$class\x00$v"] = true;
+				}
 			}
 		}
 
-		foreach ($arr as $k => &$v) {
+		foreach ($arr as $k => $v) {
 			if (!isset($props) || isset($props[$k])) {
-				$out .= "$space\t"
+				$out .= $space . $this->indentation
 					. ($keyPart = $this->dumpVar($k) . ' => ')
 					. $this->dumpVar($v, $parents, $level + 1, strlen($keyPart))
 					. ",\n";
 			}
 		}
 
-		array_pop($parents);
-		$out .= $space;
-		return $class === \stdClass::class
-			? "(object) [$out]"
-			: '\\' . self::class . "::createObject('$class', [$out])";
+		return '\\' . self::class . "::createObject(\\$class::class, [$out$space])";
+	}
+
+
+	private function dumpLiteral(Literal $var, int $level): string
+	{
+		$s = $var->formatWith($this);
+		$s = Nette\Utils\Strings::unixNewLines($s);
+		$s = Nette\Utils\Strings::indent(trim($s), $level, $this->indentation);
+		return ltrim($s, $this->indentation);
 	}
 
 
 	/**
-	 * Generates PHP statement.
+	 * Generates PHP statement. Supports placeholders: ?  \?  $?  ->?  ::?  ...?  ...?:  ?*
 	 */
-	public function format(string $statement, ...$args): string
+	public function format(string $statement, mixed ...$args): string
 	{
-		$tokens = preg_split('#(\.\.\.\?:?|\$\?|->\?|::\?|\\\\\?|\?\*|\?)#', $statement, -1, PREG_SPLIT_DELIM_CAPTURE);
+		$tokens = preg_split('#(\.\.\.\?:?|\$\?|->\?|::\?|\\\\\?|\?\*|\?(?!\w))#', $statement, -1, PREG_SPLIT_DELIM_CAPTURE);
 		$res = '';
 		foreach ($tokens as $n => $token) {
 			if ($n % 2 === 0) {
 				$res .= $token;
-			} elseif ($token === '\\?') {
+			} elseif ($token === '\?') {
 				$res .= '?';
 			} elseif (!$args) {
 				throw new Nette\InvalidArgumentException('Insufficient number of arguments.');
@@ -188,6 +234,7 @@ final class Dumper
 				if (!is_array($arg)) {
 					throw new Nette\InvalidArgumentException('Argument must be an array.');
 				}
+
 				$res .= $this->dumpArguments($arg, strlen($res) - strrpos($res, "\n"), $token === '...?:');
 
 			} else { // $  ->  ::
@@ -195,39 +242,47 @@ final class Dumper
 				if ($arg instanceof Literal || !Helpers::isIdentifier($arg)) {
 					$arg = '{' . $this->dumpVar($arg) . '}';
 				}
+
 				$res .= substr($token, 0, -1) . $arg;
 			}
 		}
+
 		if ($args) {
 			throw new Nette\InvalidArgumentException('Insufficient number of placeholders.');
 		}
+
 		return $res;
 	}
 
 
-	private function dumpArguments(array &$var, int $column, bool $named): string
+	/** @param  mixed[]  $args */
+	private function dumpArguments(array $args, int $column, bool $named): string
 	{
-		$outInline = $outWrapped = '';
-
-		foreach ($var as $k => &$v) {
-			$k = !$named || is_int($k) ? '' : $k . ': ';
-			$outInline .= $outInline === '' ? '' : ', ';
-			$outInline .= $k . $this->dumpVar($v, [$var], 0, $column + strlen($outInline));
-			$outWrapped .= ($outWrapped === '' ? '' : ',') . "\n\t" . $k . $this->dumpVar($v, [$var], 1);
+		$pairs = [];
+		foreach ($args as $k => $v) {
+			$name = $named && !is_int($k) ? $k . ': ' : '';
+			$pairs[] = $name . $this->dumpVar($v, [$args], 0, $column + strlen($name) + 1); // 1 = ) after args
 		}
 
-		return count($var) > 1 && (strpos($outInline, "\n") !== false || $column + strlen($outInline) > $this->wrapLength)
-			? $outWrapped . "\n"
-			: $outInline;
+		$line = implode(', ', $pairs);
+		return count($args) < 2 || (!str_contains($line, "\n") && $column + strlen($line) <= $this->wrapLength)
+			? $line
+			: "\n" . $this->indentation . implode(",\n" . $this->indentation, $pairs) . ",\n";
 	}
 
 
 	/**
-	 * @return object
+	 * @param  class-string  $class
+	 * @param  mixed[]  $props
 	 * @internal
 	 */
-	public static function createObject(string $class, array $props)
+	public static function createObject(string $class, array $props): object
 	{
+		if (method_exists($class, '__unserialize')) {
+			$obj = (new \ReflectionClass($class))->newInstanceWithoutConstructor();
+			$obj->__unserialize($props);
+			return $obj;
+		}
 		return unserialize('O' . substr(serialize($class), 1, -1) . substr(serialize($props), 1));
 	}
 }

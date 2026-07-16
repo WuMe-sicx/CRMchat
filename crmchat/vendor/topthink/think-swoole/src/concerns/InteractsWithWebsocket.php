@@ -2,99 +2,185 @@
 
 namespace think\swoole\concerns;
 
+use Swoole\Atomic;
+use Swoole\Coroutine;
+use Swoole\Coroutine\Channel;
 use Swoole\Http\Request;
-use Swoole\Websocket\Frame;
-use Swoole\Websocket\Server;
+use Swoole\Http\Response;
+use Swoole\WebSocket\CloseFrame;
+use Swoole\WebSocket\Frame;
 use think\App;
-use think\Container;
+use think\Event;
 use think\helper\Str;
+use think\Http;
+use think\swoole\contract\websocket\HandlerInterface;
 use think\swoole\contract\websocket\RoomInterface;
+use think\swoole\message\PushMessage;
 use think\swoole\Middleware;
 use think\swoole\Websocket;
 use think\swoole\websocket\Room;
+use Throwable;
 
 /**
  * Trait InteractsWithWebsocket
  * @package think\swoole\concerns
  *
  * @property App $app
- * @property Container $container
- * @method \Swoole\Server getServer()
+ * @property App $container
  */
 trait InteractsWithWebsocket
 {
-    /**
-     * @var boolean
-     */
-    protected $isWebsocketServer = false;
 
     /**
      * @var RoomInterface
      */
-    protected $websocketRoom;
+    protected $wsRoom;
 
     /**
-     * Websocket server events.
-     *
-     * @var array
+     * @var Channel[]
      */
-    protected $wsEvents = ['open', 'message', 'close'];
+    protected $wsMessageChannel = [];
+
+    protected $wsEnable = false;
+
+    /** @var Atomic */
+    protected $wsIdAtomic;
 
     /**
-     * "onOpen" listener.
+     * "onHandShake" listener.
      *
-     * @param Server $server
      * @param Request $req
+     * @param Response $res
      */
-    public function onOpen($server, $req)
+    public function onHandShake($req, $res)
     {
-        $this->waitCoordinator('workerStart');
-
-        $this->runInSandbox(function (App $app, Websocket $websocket) use ($req) {
+        $this->runInSandbox(function (App $app, Http $http, Event $event) use ($req, $res) {
             $request = $this->prepareRequest($req);
-            $app->instance('request', $request);
-            $request = $this->setRequestThroughMiddleware($app, $request);
-            $websocket->setSender($req->fd);
-            $websocket->onOpen($req->fd, $request);
-        }, $req->fd, true);
-    }
 
-    /**
-     * "onMessage" listener.
-     *
-     * @param Server $server
-     * @param Frame $frame
-     */
-    public function onMessage($server, $frame)
-    {
-        $this->runInSandbox(function (Websocket $websocket) use ($frame) {
-            $websocket->setSender($frame->fd);
-            $websocket->onMessage($frame);
-        }, $frame->fd, true);
-    }
+            //路由调度
+            $useRoute = $this->getConfig('websocket.route', false);
+            if ($useRoute) {
+                $response = $http->run($request);
+                if (!$response instanceof \think\swoole\response\Websocket) {
+                    $res->close();
+                    return;
+                }
+                $event->subscribe([$response]);
+            } else {
+                $request = $this->setRequestThroughMiddleware($app, $request);
+            }
 
-    /**
-     * "onClose" listener.
-     *
-     * @param Server $server
-     * @param int $fd
-     * @param int $reactorId
-     */
-    public function onClose($server, $fd, $reactorId)
-    {
-        if (!$server instanceof Server || !$this->isWebsocketServer($fd)) {
-            return;
-        }
+            //自动处理Sec-WebSocket-Protocol
+            if ($protocol = $request->header('sec-websocket-protocol')) {
+                $res->header('sec-websocket-protocol', $protocol);
+            }
 
-        $this->runInSandbox(function (Websocket $websocket) use ($fd, $reactorId) {
-            $websocket->setSender($fd);
+            $res->upgrade();
+
+            $websocket = $app->make(Websocket::class, [], true);
+            $app->instance(Websocket::class, $websocket);
+
+            $websocket->setClient($res);
+
+            $fd = $this->wsIdAtomic->add();
+
+            $this->wsMessageChannel[$fd] = new Channel(1);
+
+            Coroutine::create(function () use ($websocket, $res, $fd) {
+                //推送消息
+                while ($message = $this->wsMessageChannel[$fd]->pop()) {
+                    $websocket->setConnected($res->push($message));
+                }
+            });
+
             try {
-                $websocket->onClose($fd, $reactorId);
+                // {nodeId}.{workerId}.{fd}
+                $id = "{$this->getNodeId()}.{$this->workerId}.{$fd}";
+
+                $websocket->setSender($id);
+                $websocket->join($id);
+
+                $handler = $app->make(HandlerInterface::class);
+
+                $this->runWithBarrier(function () use ($request, $handler) {
+                    try {
+                        $handler->onOpen($request);
+                    } catch (Throwable $e) {
+                        $this->logServerError($e);
+                    }
+                });
+
+                $this->runWithBarrier(function () use ($handler, $res) {
+
+                    $cid      = Coroutine::getCid();
+                    $messages = 0;
+                    $wait     = false;
+
+                    $frame = null;
+                    while (true) {
+                        /** @var Frame|false|string $recv */
+                        $recv = $res->recv();
+                        if ($recv === '' || $recv === false || $recv instanceof CloseFrame) {
+                            break;
+                        }
+
+                        if (empty($frame)) {
+                            $frame         = new Frame();
+                            $frame->opcode = $recv->opcode;
+                            $frame->flags  = $recv->flags;
+                            $frame->fd     = $recv->fd;
+                            $frame->finish = false;
+                        }
+
+                        $frame->data .= $recv->data;
+
+                        $frame->finish = $recv->finish;
+
+                        if ($frame->finish) {
+                            Coroutine::create(function () use (&$wait, &$messages, $cid, $frame, $handler) {
+                                ++$messages;
+                                Coroutine::defer(function () use (&$wait, &$messages, $cid) {
+                                    --$messages;
+                                    if ($wait) {
+                                        Coroutine::resume($cid);
+                                    }
+                                });
+                                try {
+                                    $handler->onMessage($frame);
+                                } catch (Throwable $e) {
+                                    $this->logServerError($e);
+                                }
+                            });
+                            $frame = null;
+                        }
+                    }
+
+                    //等待消息执行完毕
+                    while ($messages > 0) {
+                        $wait = true;
+                        Coroutine::yield();
+                    }
+                });
+
+                $this->runWithBarrier(function () use ($handler) {
+                    try {
+                        $handler->onClose();
+                    } catch (Throwable $e) {
+                        $this->logServerError($e);
+                    }
+                });
+                //关闭连接
+                $res->close();
             } finally {
                 // leave all rooms
                 $websocket->leave();
+                if (isset($this->wsMessageChannel[$fd])) {
+                    $this->wsMessageChannel[$fd]->close();
+                    unset($this->wsMessageChannel[$fd]);
+                }
+                $websocket->setConnected(false);
             }
-        }, $fd);
+        });
     }
 
     /**
@@ -104,6 +190,7 @@ trait InteractsWithWebsocket
      */
     protected function setRequestThroughMiddleware(App $app, \think\Request $request)
     {
+        $app->instance('request', $request);
         return Middleware::make($app, $this->getConfig('websocket.middleware', []))
             ->pipeline()
             ->send($request)
@@ -117,31 +204,39 @@ trait InteractsWithWebsocket
      */
     protected function prepareWebsocket()
     {
-        if (!$this->isWebsocketServer = $this->getConfig('websocket.enable', false)) {
-            return;
-        }
-
-        $this->events = array_merge($this->events ?? [], $this->wsEvents);
-
+        $this->prepareWebsocketIdAtomic();
         $this->prepareWebsocketRoom();
+
+        $this->onEvent('message', function ($message) {
+            if ($message instanceof PushMessage) {
+                if (isset($this->wsMessageChannel[$message->fd])) {
+                    if ($message->data instanceof Frame) {
+                        $frame = $message->data;
+                    } else {
+                        $frame         = new Frame();
+                        $frame->data   = $message->data;
+                        $frame->opcode = $message->opcode;
+                    }
+
+                    $this->wsMessageChannel[$message->fd]->push($frame);
+                }
+            }
+        });
 
         $this->onEvent('workerStart', function () {
             $this->bindWebsocketRoom();
             $this->bindWebsocketHandler();
             $this->prepareWebsocketListener();
         });
+
+        $this->onEvent('beforeWorkerStop', function () {
+            $this->wsRoom?->clear($this->getNodeId(), $this->workerId);
+        });
     }
 
-    /**
-     * Check if it's a websocket fd.
-     *
-     * @param int $fd
-     *
-     * @return bool
-     */
-    protected function isWebsocketServer(int $fd): bool
+    protected function prepareWebsocketIdAtomic()
     {
-        return $this->getServer()->getClientInfo($fd)['websocket_status'] ?? false;
+        $this->wsIdAtomic = new Atomic();
     }
 
     /**
@@ -149,9 +244,8 @@ trait InteractsWithWebsocket
      */
     protected function prepareWebsocketRoom()
     {
-        // create room instance and initialize
-        $this->websocketRoom = $this->container->make(Room::class);
-        $this->websocketRoom->prepare();
+        $this->wsRoom = $this->container->make(Room::class);
+        $this->wsRoom->prepare();
     }
 
     protected function prepareWebsocketListener()
@@ -175,9 +269,7 @@ trait InteractsWithWebsocket
     protected function bindWebsocketHandler()
     {
         $handlerClass = $this->getConfig('websocket.handler');
-        if ($handlerClass && is_subclass_of($handlerClass, Websocket::class)) {
-            $this->app->bind(Websocket::class, $handlerClass);
-        }
+        $this->app->bind(HandlerInterface::class, $handlerClass);
     }
 
     /**
@@ -185,7 +277,7 @@ trait InteractsWithWebsocket
      */
     protected function bindWebsocketRoom(): void
     {
-        $this->app->instance(Room::class, $this->websocketRoom);
+        $this->app->instance(Room::class, $this->wsRoom);
     }
 
 }

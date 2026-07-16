@@ -15,6 +15,7 @@ namespace crmeb\utils;
 use crmeb\exceptions\AdminException;
 use crmeb\services\CacheService;
 use Firebase\JWT\JWT;
+use Firebase\JWT\Key;
 use think\facade\Env;
 
 /**
@@ -37,6 +38,20 @@ class JwtAuth
     protected $app_key = 'crmeb_app_key';
 
     /**
+     * 读取 JWT 签名密钥;php-jwt 7 起 HS256 密钥必须 ≥32 字节,短密钥在此显式报配置错误
+     * (部署要求见 issue #18)而非抛出底层库的晦涩异常
+     * @return string
+     */
+    protected function signKey(): string
+    {
+        $key = Env::get('app_key', $this->app_key);
+        if (strlen((string)$key) < 32) {
+            throw new AdminException('APP_KEY 未配置或长度不足 32 字节,无法进行 JWT 签名/校验;请在 .env 配置足长 APP_KEY(如 openssl rand -hex 32 生成)');
+        }
+        return $key;
+    }
+
+    /**
      * 获取token
      * @param int $id
      * @param string $type
@@ -57,7 +72,7 @@ class JwtAuth
             'exp' => $exp,
         ];
         $params['jti'] = compact('id', 'type');
-        $token = JWT::encode($params, Env::get('app_key', $this->app_key));
+        $token = JWT::encode($params, $this->signKey(), 'HS256');
 
         return compact('token', 'params');
     }
@@ -82,7 +97,7 @@ class JwtAuth
     {
         JWT::$leeway = 60;
 
-        JWT::decode($this->token, Env::get('app_key', $this->app_key), array('HS256'));
+        JWT::decode($this->token, new Key($this->signKey(), 'HS256'));
 
         $this->token = null;
     }

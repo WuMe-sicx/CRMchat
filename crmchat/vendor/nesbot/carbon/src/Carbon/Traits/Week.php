@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 /**
  * This file is part of the Carbon package.
  *
@@ -8,7 +10,10 @@
  * For the full copyright and license information, please view the LICENSE
  * file that was distributed with this source code.
  */
+
 namespace Carbon\Traits;
+
+use Carbon\CarbonInterval;
 
 /**
  * Trait Week.
@@ -27,9 +32,9 @@ namespace Carbon\Traits;
  * @method static addWeeks(int $weeks = 1)
  * @method static copy()
  * @method static dayOfYear(int $dayOfYear)
- * @method string getTranslationMessage(string $key, string $locale = null, string $default = null, $translator = null)
- * @method static next(int $day)
- * @method static startOfWeek(int $day = 1)
+ * @method string getTranslationMessage(string $key, ?string $locale = null, ?string $default = null, $translator = null)
+ * @method static next(int|string $modifier = null)
+ * @method static startOfWeek(int $day = null)
  * @method static subWeeks(int $weeks = 1)
  * @method static year(int $year = null)
  */
@@ -50,8 +55,8 @@ trait Week
     {
         return $this->weekYear(
             $year,
-            $dayOfWeek ?? 1,
-            $dayOfYear ?? 4
+            $dayOfWeek ?? static::MONDAY,
+            $dayOfYear ?? static::THURSDAY,
         );
     }
 
@@ -68,29 +73,29 @@ trait Week
      */
     public function weekYear($year = null, $dayOfWeek = null, $dayOfYear = null)
     {
-        $dayOfWeek = $dayOfWeek ?? $this->getTranslationMessage('first_day_of_week') ?? 0;
+        $dayOfWeek = $dayOfWeek ?? $this->getTranslationMessage('first_day_of_week') ?? static::SUNDAY;
         $dayOfYear = $dayOfYear ?? $this->getTranslationMessage('day_of_first_week_of_year') ?? 1;
 
         if ($year !== null) {
             $year = (int) round($year);
 
             if ($this->weekYear(null, $dayOfWeek, $dayOfYear) === $year) {
-                return $this->copy();
+                return $this->avoidMutation();
             }
 
             $week = $this->week(null, $dayOfWeek, $dayOfYear);
             $day = $this->dayOfWeek;
             $date = $this->year($year);
-            switch ($date->weekYear(null, $dayOfWeek, $dayOfYear) - $year) {
-                case 1:
-                    $date = $date->subWeeks(26);
-                    break;
-                case -1:
-                    $date = $date->addWeeks(26);
-                    break;
-            }
 
-            $date = $date->addWeeks($week - $date->week(null, $dayOfWeek, $dayOfYear))->startOfWeek($dayOfWeek);
+            $date = match ($date->weekYear(null, $dayOfWeek, $dayOfYear) - $year) {
+                CarbonInterval::POSITIVE => $date->subWeeks(static::WEEKS_PER_YEAR / 2),
+                CarbonInterval::NEGATIVE => $date->addWeeks(static::WEEKS_PER_YEAR / 2),
+                default => $date,
+            };
+
+            $date = $date
+                ->addWeeks($week - $date->week(null, $dayOfWeek, $dayOfYear))
+                ->startOfWeek($dayOfWeek);
 
             if ($date->dayOfWeek === $day) {
                 return $date;
@@ -101,13 +106,13 @@ trait Week
 
         $year = $this->year;
         $day = $this->dayOfYear;
-        $date = $this->copy()->dayOfYear($dayOfYear)->startOfWeek($dayOfWeek);
+        $date = $this->avoidMutation()->dayOfYear($dayOfYear)->startOfWeek($dayOfWeek);
 
         if ($date->year === $year && $day < $date->dayOfYear) {
             return $year - 1;
         }
 
-        $date = $this->copy()->addYear()->dayOfYear($dayOfYear)->startOfWeek($dayOfWeek);
+        $date = $this->avoidMutation()->addYear()->dayOfYear($dayOfYear)->startOfWeek($dayOfWeek);
 
         if ($date->year === $year && $day >= $date->dayOfYear) {
             return $year + 1;
@@ -129,8 +134,8 @@ trait Week
     public function isoWeeksInYear($dayOfWeek = null, $dayOfYear = null)
     {
         return $this->weeksInYear(
-            $dayOfWeek ?? 1,
-            $dayOfYear ?? 4
+            $dayOfWeek ?? static::MONDAY,
+            $dayOfYear ?? static::THURSDAY,
         );
     }
 
@@ -146,21 +151,21 @@ trait Week
      */
     public function weeksInYear($dayOfWeek = null, $dayOfYear = null)
     {
-        $dayOfWeek = $dayOfWeek ?? $this->getTranslationMessage('first_day_of_week') ?? 0;
+        $dayOfWeek = $dayOfWeek ?? $this->getTranslationMessage('first_day_of_week') ?? static::SUNDAY;
         $dayOfYear = $dayOfYear ?? $this->getTranslationMessage('day_of_first_week_of_year') ?? 1;
         $year = $this->year;
-        $start = $this->copy()->dayOfYear($dayOfYear)->startOfWeek($dayOfWeek);
+        $start = $this->avoidMutation()->dayOfYear($dayOfYear)->startOfWeek($dayOfWeek);
         $startDay = $start->dayOfYear;
         if ($start->year !== $year) {
             $startDay -= $start->daysInYear;
         }
-        $end = $this->copy()->addYear()->dayOfYear($dayOfYear)->startOfWeek($dayOfWeek);
+        $end = $this->avoidMutation()->addYear()->dayOfYear($dayOfYear)->startOfWeek($dayOfWeek);
         $endDay = $end->dayOfYear;
         if ($end->year !== $year) {
             $endDay += $this->daysInYear;
         }
 
-        return (int) round(($endDay - $startDay) / 7);
+        return (int) round(($endDay - $startDay) / static::DAYS_PER_WEEK);
     }
 
     /**
@@ -184,12 +189,14 @@ trait Week
             return $date->addWeeks(round($week) - $this->week(null, $dayOfWeek, $dayOfYear));
         }
 
-        $start = $date->copy()->dayOfYear($dayOfYear)->startOfWeek($dayOfWeek);
-        $end = $date->copy()->startOfWeek($dayOfWeek);
+        $start = $date->avoidMutation()->shiftTimezone('UTC')->dayOfYear($dayOfYear)->startOfWeek($dayOfWeek);
+        $end = $date->avoidMutation()->shiftTimezone('UTC')->startOfWeek($dayOfWeek);
+
         if ($start > $end) {
-            $start = $start->subWeeks(26)->dayOfYear($dayOfYear)->startOfWeek($dayOfWeek);
+            $start = $start->subWeeks(static::WEEKS_PER_YEAR / 2)->dayOfYear($dayOfYear)->startOfWeek($dayOfWeek);
         }
-        $week = (int) ($start->diffInDays($end) / 7 + 1);
+
+        $week = (int) ($start->diffInDays($end) / static::DAYS_PER_WEEK + 1);
 
         return $week > $end->weeksInYear($dayOfWeek, $dayOfYear) ? 1 : $week;
     }
@@ -209,8 +216,8 @@ trait Week
     {
         return $this->week(
             $week,
-            $dayOfWeek ?? 1,
-            $dayOfYear ?? 4
+            $dayOfWeek ?? static::MONDAY,
+            $dayOfYear ?? static::THURSDAY,
         );
     }
 }

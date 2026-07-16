@@ -6,33 +6,29 @@ use Closure;
 use InvalidArgumentException;
 use ReflectionObject;
 use RuntimeException;
-use think\App;
 use think\Config;
 use think\Container;
 use think\Event;
-use think\Http;
+use think\exception\Handle;
 use think\swoole\concerns\ModifyProperty;
 use think\swoole\contract\ResetterInterface;
 use think\swoole\coroutine\Context;
 use think\swoole\resetters\ClearInstances;
 use think\swoole\resetters\ResetConfig;
 use think\swoole\resetters\ResetEvent;
+use think\swoole\resetters\ResetModel;
+use think\swoole\resetters\ResetPaginator;
 use think\swoole\resetters\ResetService;
 use Throwable;
-use think\swoole\App as SwooleApp;
 
 class Sandbox
 {
     use ModifyProperty;
 
-    /**
-     * The app containers in different coroutine environment.
-     *
-     * @var SwooleApp[]
-     */
+    /** @var App[] */
     protected $snapshots = [];
 
-    /** @var SwooleApp */
+    /** @var App */
     protected $app;
 
     /** @var Config */
@@ -45,13 +41,13 @@ class Sandbox
     protected $resetters = [];
     protected $services  = [];
 
-    public function __construct(Container $app)
+    public function __construct(App $app)
     {
         $this->setBaseApp($app);
         $this->initialize();
     }
 
-    public function setBaseApp(Container $app)
+    public function setBaseApp(App $app)
     {
         $this->app = $app;
 
@@ -69,8 +65,6 @@ class Sandbox
             return $this->getApplication();
         });
 
-        $this->app->bind(Http::class, \think\swoole\Http::class);
-
         $this->setInitialConfig();
         $this->setInitialServices();
         $this->setInitialEvent();
@@ -79,40 +73,31 @@ class Sandbox
         return $this;
     }
 
-    public function run(Closure $callable, $fd = null, $persistent = false)
+    public function run(Closure $callable)
     {
-        $this->init($fd);
-
+        $this->init();
+        $app = $this->getApplication();
         try {
-            $this->getApplication()->invoke($callable, [$this]);
+            $app->invoke($callable, [$this]);
         } catch (Throwable $e) {
-            throw $e;
+            $app->make(Handle::class)->report($e);
         } finally {
-            $this->clear(!$persistent);
+            $this->clear();
         }
     }
 
-    public function init($fd = null)
+    public function init()
     {
-        if (!is_null($fd)) {
-            Context::setData('_fd', $fd);
-        }
         $app = $this->getApplication(true);
         $this->setInstance($app);
         $this->resetApp($app);
     }
 
-    public function clear($snapshot = true)
+    public function clear()
     {
-        if ($snapshot && $this->getSnapshot()) {
+        if ($app = $this->getSnapshot()) {
+            $app->clearInstances();
             unset($this->snapshots[$this->getSnapshotId()]);
-
-            // 垃圾回收
-            $divisor     = $this->config->get('swoole.gc.divisor', 100);
-            $probability = $this->config->get('swoole.gc.probability', 1);
-            if (random_int(1, $divisor) <= $probability) {
-                gc_collect_cycles();
-            }
         }
 
         Context::clear();
@@ -121,8 +106,8 @@ class Sandbox
 
     public function getApplication($init = false)
     {
-        $snapshot = $this->getSnapshot();
-        if ($snapshot instanceof Container) {
+        $snapshot = $this->getSnapshot($init);
+        if ($snapshot instanceof App) {
             return $snapshot;
         }
 
@@ -135,32 +120,28 @@ class Sandbox
         throw new InvalidArgumentException('The app object has not been initialized');
     }
 
-    protected function getSnapshotId()
+    protected function getSnapshotId($init = false)
     {
-        if ($fd = Context::getData('_fd')) {
-            return 'fd_' . $fd;
-        }
-
-        return Context::getCoroutineId();
+        return Context::getRootId($init);
     }
 
     /**
      * Get current snapshot.
      * @return App|null
      */
-    public function getSnapshot()
+    public function getSnapshot($init = false)
     {
-        return $this->snapshots[$this->getSnapshotId()] ?? null;
+        return $this->snapshots[$this->getSnapshotId($init)] ?? null;
     }
 
-    public function setSnapshot(Container $snapshot)
+    public function setSnapshot(App $snapshot)
     {
         $this->snapshots[$this->getSnapshotId()] = $snapshot;
 
         return $this;
     }
 
-    public function setInstance(Container $app)
+    public function setInstance(App $app)
     {
         $app->instance('app', $app);
         $app->instance(Container::class, $app);
@@ -232,6 +213,8 @@ class Sandbox
             ResetConfig::class,
             ResetEvent::class,
             ResetService::class,
+            ResetModel::class,
+            ResetPaginator::class,
         ];
 
         $resetters = array_merge($resetters, $this->config->get('swoole.resetters', []));
@@ -248,9 +231,9 @@ class Sandbox
     /**
      * Reset Application.
      *
-     * @param Container $app
+     * @param App $app
      */
-    protected function resetApp(Container $app)
+    protected function resetApp(App $app)
     {
         foreach ($this->resetters as $resetter) {
             $resetter->handle($app, $this);

@@ -11,10 +11,10 @@ class Context
 
     /**
      * 获取协程上下文
-     * @param null $cid
+     * @param int $cid
      * @return Coroutine\Context
      */
-    public static function get($cid = null)
+    public static function get($cid = 0)
     {
         return Coroutine::getContext($cid);
     }
@@ -22,10 +22,10 @@ class Context
     public static function getDataObject()
     {
         $context = self::get();
-        if (!isset($context['data'])) {
-            $context['data'] = new ArrayObject();
+        if (!isset($context['#data'])) {
+            $context['#data'] = new ArrayObject();
         }
-        return $context['data'];
+        return $context['#data'];
     }
 
     /**
@@ -107,9 +107,65 @@ class Context
     /**
      * 获取当前协程ID
      * @return mixed
+     * @deprecated
      */
     public static function getCoroutineId()
     {
-        return Coroutine::getuid();
+        return Coroutine::getCid();
+    }
+
+    /**
+     * 获取当前协程ID
+     * @return mixed
+     */
+    public static function getId()
+    {
+        return Coroutine::getCid();
+    }
+
+    /**
+     * 获取父级协程ID
+     * @param int $id
+     * @return mixed
+     */
+    public static function getPid($id = 0)
+    {
+        if (self::get($id)->offsetExists('#pid')) {
+            return self::get($id)->offsetGet('#pid');
+        }
+        return Coroutine::getPcid($id);
+    }
+
+    /**
+     * 绑定父级协程ID
+     * @param $id
+     */
+    public static function attach($id)
+    {
+        self::get()->offsetSet('#pid', $id);
+    }
+
+    /**
+     * 获取根协程ID
+     * @param bool $init
+     * @return mixed
+     */
+    public static function getRootId($init = false)
+    {
+        if ($init) {
+            self::get()->offsetSet('#root', true);
+            return self::getId();
+        } else {
+            $cid = self::getId();
+            while (!self::get($cid)->offsetExists('#root')) {
+                $cid = self::getPid($cid);
+
+                if ($cid < 1) {
+                    break;
+                }
+            }
+
+            return $cid;
+        }
     }
 }

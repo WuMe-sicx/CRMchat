@@ -1,197 +1,52 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\PhpGenerator;
 
 use Nette;
+use function array_diff, array_map, func_num_args, strtolower;
 
 
 /**
- * Class/Interface/Trait description.
- *
- * @property Method[] $methods
- * @property Property[] $properties
+ * Definition of a class with properties, methods, constants, traits and PHP attributes.
  */
-final class ClassType
+final class ClassType extends ClassLike
 {
-	use Nette\SmartObject;
-	use Traits\CommentAware;
-	use Traits\AttributeAware;
+	use Traits\ConstantsAware;
+	use Traits\MethodsAware;
+	use Traits\PropertiesAware;
+	use Traits\TraitsAware;
 
+	#[\Deprecated]
 	public const
 		TYPE_CLASS = 'class',
 		TYPE_INTERFACE = 'interface',
-		TYPE_TRAIT = 'trait';
+		TYPE_TRAIT = 'trait',
+		TYPE_ENUM = 'enum';
 
-	public const
-		VISIBILITY_PUBLIC = 'public',
-		VISIBILITY_PROTECTED = 'protected',
-		VISIBILITY_PRIVATE = 'private';
+	private bool $final = false;
+	private bool $abstract = false;
+	private ?string $extends = null;
+	private bool $readOnly = false;
 
-	/** @var PhpNamespace|null */
-	private $namespace;
-
-	/** @var string|null */
-	private $name;
-
-	/** @var string  class|interface|trait */
-	private $type = self::TYPE_CLASS;
-
-	/** @var bool */
-	private $final = false;
-
-	/** @var bool */
-	private $abstract = false;
-
-	/** @var string|string[] */
-	private $extends = [];
-
-	/** @var string[] */
-	private $implements = [];
-
-	/** @var array[] */
-	private $traits = [];
-
-	/** @var Constant[] name => Constant */
-	private $consts = [];
-
-	/** @var Property[] name => Property */
-	private $properties = [];
-
-	/** @var Method[] name => Method */
-	private $methods = [];
+	/** @var list<string> */
+	private array $implements = [];
 
 
-	/**
-	 * @param  string|object  $class
-	 */
-	public static function from($class): self
+	public function __construct(?string $name = null)
 	{
-		return (new Factory)->fromClassReflection(new \ReflectionClass($class));
-	}
-
-
-	/**
-	 * @param  string|object  $class
-	 */
-	public static function withBodiesFrom($class): self
-	{
-		return (new Factory)->fromClassReflection(new \ReflectionClass($class), true);
-	}
-
-
-	public function __construct(string $name = null, PhpNamespace $namespace = null)
-	{
-		$this->setName($name);
-		$this->namespace = $namespace;
-	}
-
-
-	public function __toString(): string
-	{
-		try {
-			return (new Printer)->printClass($this, $this->namespace);
-		} catch (\Throwable $e) {
-			if (PHP_VERSION_ID >= 70400) {
-				throw $e;
-			}
-			trigger_error('Exception in ' . __METHOD__ . "(): {$e->getMessage()} in {$e->getFile()}:{$e->getLine()}", E_USER_ERROR);
-			return '';
+		parent::__construct($name ?? 'foo', func_num_args() > 1 ? func_get_arg(1) : null); // backward compatibility
+		if ($name === null) {
+			$this->setName(null);
 		}
 	}
 
 
-	/** @deprecated  an object can be in multiple namespaces */
-	public function getNamespace(): ?PhpNamespace
-	{
-		return $this->namespace;
-	}
-
-
-	/** @return static */
-	public function setName(?string $name): self
-	{
-		if ($name !== null && !Helpers::isIdentifier($name)) {
-			throw new Nette\InvalidArgumentException("Value '$name' is not valid class name.");
-		}
-		$this->name = $name;
-		return $this;
-	}
-
-
-	public function getName(): ?string
-	{
-		return $this->name;
-	}
-
-
-	/** @return static */
-	public function setClass(): self
-	{
-		$this->type = self::TYPE_CLASS;
-		return $this;
-	}
-
-
-	public function isClass(): bool
-	{
-		return $this->type === self::TYPE_CLASS;
-	}
-
-
-	/** @return static */
-	public function setInterface(): self
-	{
-		$this->type = self::TYPE_INTERFACE;
-		return $this;
-	}
-
-
-	public function isInterface(): bool
-	{
-		return $this->type === self::TYPE_INTERFACE;
-	}
-
-
-	/** @return static */
-	public function setTrait(): self
-	{
-		$this->type = self::TYPE_TRAIT;
-		return $this;
-	}
-
-
-	public function isTrait(): bool
-	{
-		return $this->type === self::TYPE_TRAIT;
-	}
-
-
-	/** @return static */
-	public function setType(string $type): self
-	{
-		if (!in_array($type, [self::TYPE_CLASS, self::TYPE_INTERFACE, self::TYPE_TRAIT], true)) {
-			throw new Nette\InvalidArgumentException('Argument must be class|interface|trait.');
-		}
-		$this->type = $type;
-		return $this;
-	}
-
-
-	public function getType(): string
-	{
-		return $this->type;
-	}
-
-
-	/** @return static */
-	public function setFinal(bool $state = true): self
+	public function setFinal(bool $state = true): static
 	{
 		$this->final = $state;
 		return $this;
@@ -204,8 +59,7 @@ final class ClassType
 	}
 
 
-	/** @return static */
-	public function setAbstract(bool $state = true): self
+	public function setAbstract(bool $state = true): static
 	{
 		$this->abstract = $state;
 		return $this;
@@ -218,43 +72,37 @@ final class ClassType
 	}
 
 
-	/**
-	 * @param  string|string[]  $names
-	 * @return static
-	 */
-	public function setExtends($names): self
+	public function setReadOnly(bool $state = true): static
 	{
-		if (!is_string($names) && !is_array($names)) {
-			throw new Nette\InvalidArgumentException('Argument must be string or string[].');
-		}
-		$this->validateNames((array) $names);
-		$this->extends = $names;
+		$this->readOnly = $state;
 		return $this;
 	}
 
 
-	/** @return string|string[] */
-	public function getExtends()
+	public function isReadOnly(): bool
+	{
+		return $this->readOnly;
+	}
+
+
+	public function setExtends(?string $name): static
+	{
+		if ($name) {
+			$this->validateNames([$name]);
+		}
+		$this->extends = $name;
+		return $this;
+	}
+
+
+	public function getExtends(): ?string
 	{
 		return $this->extends;
 	}
 
 
-	/** @return static */
-	public function addExtend(string $name): self
-	{
-		$this->validateNames([$name]);
-		$this->extends = (array) $this->extends;
-		$this->extends[] = $name;
-		return $this;
-	}
-
-
-	/**
-	 * @param  string[]  $names
-	 * @return static
-	 */
-	public function setImplements(array $names): self
+	/** @param list<string>  $names */
+	public function setImplements(array $names): static
 	{
 		$this->validateNames($names);
 		$this->implements = $names;
@@ -262,15 +110,14 @@ final class ClassType
 	}
 
 
-	/** @return string[] */
+	/** @return list<string> */
 	public function getImplements(): array
 	{
 		return $this->implements;
 	}
 
 
-	/** @return static */
-	public function addImplement(string $name): self
+	public function addImplement(string $name): static
 	{
 		$this->validateNames([$name]);
 		$this->implements[] = $name;
@@ -278,271 +125,67 @@ final class ClassType
 	}
 
 
-	/** @return static */
-	public function removeImplement(string $name): self
+	public function removeImplement(string $name): static
 	{
-		$key = array_search($name, $this->implements, true);
-		if ($key !== false) {
-			unset($this->implements[$key]);
+		$this->implements = array_values(array_diff($this->implements, [$name]));
+		return $this;
+	}
+
+
+	public function addMember(Method|Property|Constant|TraitUse $member, bool $overwrite = false): static
+	{
+		$name = $member->getName();
+		[$type, $n] = match (true) {
+			$member instanceof Constant => ['consts', $name],
+			$member instanceof Method => ['methods', strtolower($name)],
+			$member instanceof Property => ['properties', $name],
+			$member instanceof TraitUse => ['traits', $name],
+		};
+		if (!$overwrite && isset($this->$type[$n])) {
+			throw new Nette\InvalidStateException("Cannot add member '$name', because it already exists.");
 		}
+		$this->$type[$n] = $member;
 		return $this;
 	}
 
 
 	/**
-	 * @param  string[]  $names
-	 * @return static
+	 * @deprecated use ClassManipulator::inheritProperty()
 	 */
-	public function setTraits(array $names): self
+	public function inheritProperty(string $name, bool $returnIfExists = false): Property
 	{
-		$this->validateNames($names);
-		$this->traits = array_fill_keys($names, []);
-		return $this;
-	}
-
-
-	/** @return string[] */
-	public function getTraits(): array
-	{
-		return array_keys($this->traits);
-	}
-
-
-	/** @internal */
-	public function getTraitResolutions(): array
-	{
-		return $this->traits;
-	}
-
-
-	/** @return static */
-	public function addTrait(string $name, array $resolutions = []): self
-	{
-		$this->validateNames([$name]);
-		$this->traits[$name] = $resolutions;
-		return $this;
-	}
-
-
-	/** @return static */
-	public function removeTrait(string $name): self
-	{
-		unset($this->traits[$name]);
-		return $this;
+		return (new ClassManipulator($this))->inheritProperty($name, $returnIfExists);
 	}
 
 
 	/**
-	 * @param  Method|Property|Constant  $member
-	 * @return static
+	 * @deprecated use ClassManipulator::inheritMethod()
 	 */
-	public function addMember($member): self
+	public function inheritMethod(string $name, bool $returnIfExists = false): Method
 	{
-		if ($member instanceof Method) {
-			if ($this->isInterface()) {
-				$member->setBody(null);
-			}
-			$this->methods[$member->getName()] = $member;
-
-		} elseif ($member instanceof Property) {
-			$this->properties[$member->getName()] = $member;
-
-		} elseif ($member instanceof Constant) {
-			$this->consts[$member->getName()] = $member;
-
-		} else {
-			throw new Nette\InvalidArgumentException('Argument must be Method|Property|Constant.');
-		}
-
-		return $this;
-	}
-
-
-	/**
-	 * @param  Constant[]|mixed[]  $consts
-	 * @return static
-	 */
-	public function setConstants(array $consts): self
-	{
-		$this->consts = [];
-		foreach ($consts as $k => $v) {
-			$const = $v instanceof Constant
-				? $v
-				: (new Constant($k))->setValue($v);
-			$this->consts[$const->getName()] = $const;
-		}
-		return $this;
-	}
-
-
-	/** @return Constant[] */
-	public function getConstants(): array
-	{
-		return $this->consts;
-	}
-
-
-	public function addConstant(string $name, $value): Constant
-	{
-		return $this->consts[$name] = (new Constant($name))->setValue($value);
-	}
-
-
-	/** @return static */
-	public function removeConstant(string $name): self
-	{
-		unset($this->consts[$name]);
-		return $this;
-	}
-
-
-	/**
-	 * @param  Property[]  $props
-	 * @return static
-	 */
-	public function setProperties(array $props): self
-	{
-		$this->properties = [];
-		foreach ($props as $v) {
-			if (!$v instanceof Property) {
-				throw new Nette\InvalidArgumentException('Argument must be Nette\PhpGenerator\Property[].');
-			}
-			$this->properties[$v->getName()] = $v;
-		}
-		return $this;
-	}
-
-
-	/** @return Property[] */
-	public function getProperties(): array
-	{
-		return $this->properties;
-	}
-
-
-	public function getProperty(string $name): Property
-	{
-		if (!isset($this->properties[$name])) {
-			throw new Nette\InvalidArgumentException("Property '$name' not found.");
-		}
-		return $this->properties[$name];
-	}
-
-
-	/**
-	 * @param  string  $name  without $
-	 */
-	public function addProperty(string $name, $value = null): Property
-	{
-		return $this->properties[$name] = func_num_args() > 1
-			? (new Property($name))->setValue($value)
-			: new Property($name);
-	}
-
-
-	/**
-	 * @param  string  $name without $
-	 * @return static
-	 */
-	public function removeProperty(string $name): self
-	{
-		unset($this->properties[$name]);
-		return $this;
-	}
-
-
-	public function hasProperty(string $name): bool
-	{
-		return isset($this->properties[$name]);
-	}
-
-
-	/**
-	 * @param  Method[]  $methods
-	 * @return static
-	 */
-	public function setMethods(array $methods): self
-	{
-		$this->methods = [];
-		foreach ($methods as $v) {
-			if (!$v instanceof Method) {
-				throw new Nette\InvalidArgumentException('Argument must be Nette\PhpGenerator\Method[].');
-			}
-			$this->methods[$v->getName()] = $v;
-		}
-		return $this;
-	}
-
-
-	/** @return Method[] */
-	public function getMethods(): array
-	{
-		return $this->methods;
-	}
-
-
-	public function getMethod(string $name): Method
-	{
-		if (!isset($this->methods[$name])) {
-			throw new Nette\InvalidArgumentException("Method '$name' not found.");
-		}
-		return $this->methods[$name];
-	}
-
-
-	public function addMethod(string $name): Method
-	{
-		$method = new Method($name);
-		if ($this->isInterface()) {
-			$method->setBody(null);
-		} else {
-			$method->setPublic();
-		}
-		return $this->methods[$name] = $method;
-	}
-
-
-	/** @return static */
-	public function removeMethod(string $name): self
-	{
-		unset($this->methods[$name]);
-		return $this;
-	}
-
-
-	public function hasMethod(string $name): bool
-	{
-		return isset($this->methods[$name]);
+		return (new ClassManipulator($this))->inheritMethod($name, $returnIfExists);
 	}
 
 
 	/** @throws Nette\InvalidStateException */
 	public function validate(): void
 	{
-		if ($this->abstract && $this->final) {
-			throw new Nette\InvalidStateException('Class cannot be abstract and final.');
-
-		} elseif (!$this->name && ($this->abstract || $this->final)) {
+		$name = $this->getName();
+		if ($name === null && ($this->abstract || $this->final)) {
 			throw new Nette\InvalidStateException('Anonymous class cannot be abstract or final.');
+
+		} elseif ($this->abstract && $this->final) {
+			throw new Nette\InvalidStateException("Class '$name' cannot be abstract and final at the same time.");
 		}
 	}
 
 
-	private function validateNames(array $names): void
+	public function __clone(): void
 	{
-		foreach ($names as $name) {
-			if (!Helpers::isNamespaceIdentifier($name, true)) {
-				throw new Nette\InvalidArgumentException("Value '$name' is not valid class name.");
-			}
-		}
-	}
-
-
-	public function __clone()
-	{
-		$clone = function ($item) { return clone $item; };
-		$this->consts = array_map($clone, $this->consts);
-		$this->properties = array_map($clone, $this->properties);
-		$this->methods = array_map($clone, $this->methods);
+		parent::__clone();
+		$this->consts = array_map(fn(Constant $c) => clone $c, $this->consts);
+		$this->methods = array_map(fn(Method $m) => clone $m, $this->methods);
+		$this->properties = array_map(fn(Property $p) => clone $p, $this->properties);
+		$this->traits = array_map(fn(TraitUse $t) => clone $t, $this->traits);
 	}
 }

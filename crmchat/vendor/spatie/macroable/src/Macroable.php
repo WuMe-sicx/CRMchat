@@ -9,25 +9,14 @@ use BadMethodCallException;
 
 trait Macroable
 {
-    protected static $macros = [];
+    protected static array $macros = [];
 
-    /**
-     * Register a custom macro.
-     *
-     * @param  string $name
-     * @param  object|callable  $macro
-     */
-    public static function macro(string $name, $macro)
+    public static function macro(string $name, object | callable $macro): void
     {
         static::$macros[$name] = $macro;
     }
 
-    /**
-     * Mix another object into the class.
-     *
-     * @param  object  $mixin
-     */
-    public static function mixin($mixin)
+    public static function mixin(object | string $mixin): void
     {
         $methods = (new ReflectionClass($mixin))->getMethods(
             ReflectionMethod::IS_PUBLIC | ReflectionMethod::IS_PROTECTED
@@ -51,11 +40,13 @@ trait Macroable
             throw new BadMethodCallException("Method {$method} does not exist.");
         }
 
-        if (static::$macros[$method] instanceof Closure) {
-            return call_user_func_array(Closure::bind(static::$macros[$method], null, static::class), $parameters);
+        $macro = static::$macros[$method];
+
+        if ($macro instanceof Closure) {
+            return call_user_func_array(Closure::bind($macro, null, static::class), $parameters);
         }
 
-        return call_user_func_array(static::$macros[$method], $parameters);
+        return call_user_func_array($macro, $parameters);
     }
 
     public function __call($method, $parameters)
