@@ -46,7 +46,7 @@ class JwtAuth
     {
         $key = Env::get('app_key', $this->app_key);
         if (strlen((string)$key) < 32) {
-            throw new AdminException('APP_KEY 未配置或长度不足 32 字节,无法进行 JWT 签名/校验;请在 .env 配置足长 APP_KEY(如 openssl rand -hex 32 生成)');
+            throw new AdminException('APP_KEY 未配置或长度不足 32 字节,无法进行 JWT 签名/校验;请在 .env 配置 APP_KEY(建议 openssl rand -hex 16 生成 32 字节——本项目 Encrypter 的 AES-256-CBC 要求恰好 32 字节,统一 32 字节可同时满足两者)');
         }
         return $key;
     }

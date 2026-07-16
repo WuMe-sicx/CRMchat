@@ -14,8 +14,8 @@
 namespace app\webscoket;
 
 
+use think\App;
 use think\facade\Log;
-use think\swoole\App;
 
 /**
  * Class Ping
@@ -37,12 +37,14 @@ class Ping
 
     /**
      * Ping constructor.
+     * think-swoole 4.x 适配:注入运行中的 think\App(原 think\swoole\App 提示在 v4 容器中
+     * 会 new 出未初始化实例);destroy() 移至 SwooleWorkerStart(v4 下本类每连接构造一次,
+     * 不能在构造器里清全局注册表)
      */
     public function __construct(App $app)
     {
         try {
             $this->redis = $app->cache->store('redis');
-            $this->destroy();
         } catch (\Throwable $e) {
             Log::error($e->getMessage());
         }

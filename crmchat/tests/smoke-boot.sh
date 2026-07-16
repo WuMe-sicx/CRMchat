@@ -34,8 +34,27 @@ jstatus() { php -r 'echo json_decode(stream_get_contents(STDIN))->status ?? "non
 # 1. CLI 引导
 check "CLI 引导 (think version)" "$(php think version >/dev/null 2>&1 && echo ok)" ok
 
-# 2. 管理后台页面
+# 2. 管理后台页面 + 静态资源(swoole 模式下由 think-swoole 直接服务)
 check "管理后台页面 /admin/" "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/admin/")" 200
+# 注:index.html 为单行压缩产物,grep -m1 按行计数会返回整行全部匹配,必须用 head -1 取首个
+JS_ASSET=$(curl -s "$BASE/admin/index.html" | grep -oE '/admin/js/[a-zA-Z0-9._-]+\.js' | head -1 || true)
+if [ -n "$JS_ASSET" ]; then
+  # 断言状态码与 Content-Type;think-swoole 4 无内置静态服务(v3 enable_static_handler 无对应),
+  # swoole 直连时未匹配路径由全局 miss 路由回落 SPA 壳(text/html)——生产由 nginx 服静态(#25),
+  # 该形态如实标记 SKIP 而非误判通过/失败
+  JS_HEAD=$(curl -s -o /dev/null -w '%{http_code} %{content_type}' "$BASE$JS_ASSET")
+  if printf '%s' "$JS_HEAD" | grep -qE '^200 .*(javascript|ecmascript)'; then
+    check "静态资源 $JS_ASSET(200 + javascript 类型)" ok ok
+  elif printf '%s' "$JS_HEAD" | grep -qE '^200 text/html' && [ "${SWOOLE_DIRECT:-0}" = "1" ]; then
+    # 仅显式声明 swoole 直连形态(SWOOLE_DIRECT=1)时允许 SKIP;
+    # 生产/代理入口默认失败关闭 —— 静态回落 SPA 壳意味着 nginx 静态配置缺失(#25)
+    echo "SKIP  静态资源由前置代理负责(SWOOLE_DIRECT=1 直连形态,生产需 nginx 服静态,见 issue #25)"
+  else
+    check "静态资源 $JS_ASSET(200 + javascript 类型)" "$JS_HEAD" "200 <javascript mime>"
+  fi
+else
+  echo "FAIL  未能从 /admin/index.html 提取 JS 资源路径"; fail=$((fail+1))
+fi
 
 # 3. 未鉴权 API(走 DB + Redis)
 check "登录页信息 API" "$(curl -s "$BASE/api/admin/login/info" | jstatus)" 200

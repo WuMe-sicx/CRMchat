@@ -2,36 +2,33 @@
 
 use app\webscoket\Manager;
 use Swoole\Table;
-use think\swoole\websocket\socketio\Parser;
 
+// think-swoole 4.x 配置(TP8 迁移适配):
+// v3 的 server.host/port/options 对应 v4 的 http 段;websocket.handler 语义不变;
+// tables.user.fd 由 INT 改为 STRING —— v4 的连接标识为 "{node}.{worker}.{fd}" 字符串
 return is_win() ? [] : [
-    'server'     => [
-        'host'      => env('SWOOLE_HOST', '0.0.0.0'), // 监听地址
-        'port'      => env('SWOOLE_PORT', 20108), // 监听端口
-        'mode'      => SWOOLE_PROCESS, // 运行模式 默认为SWOOLE_PROCESS
-        'sock_type' => SWOOLE_SOCK_TCP, // sock type 默认为SWOOLE_SOCK_TCP
-        'options'   => [
-            'pid_file'              => runtime_path() . 'swoole.pid',
-            'log_file'              => runtime_path() . 'swoole.log',
-            'daemonize'             => true,//是否守护进程
-            // Normally this value should be 1~4 times larger according to your cpu cores.
-            'reactor_num'           => swoole_cpu_num() * 4,
-            'worker_num'            => swoole_cpu_num() * 4,
-            'task_worker_num'       => swoole_cpu_num() * 4,
-            'task_enable_coroutine' => true,
-            'enable_static_handler' => true,
-            'document_root'         => root_path('public'),
-            'package_max_length'    => 20 * 1024 * 1024,
-            'buffer_output_size'    => 10 * 1024 * 1024,
-            'socket_buffer_size'    => 128 * 1024 * 1024,
+    // 节点标识:必须不含 "." —— think-swoole 4 的连接标识为 "{node}.{worker}.{fd}",
+    // 默认取 gethostname(),带点的主机名(如 macOS 的 xxx.local)会让 Pusher 的
+    // explode('.') 解析错乱导致推送静默丢失;多节点部署时各节点配不同值
+    'node_id'    => env('SWOOLE_NODE_ID', 'node1'),
+    'http'       => [
+        'enable'     => true,
+        'host'       => env('SWOOLE_HOST', '0.0.0.0'), // 监听地址
+        'port'       => env('SWOOLE_PORT', 20108), // 监听端口
+        // v3 同步阻塞模型用 CPU×4 超配;v4 协程模型单 worker 即可并发,默认 CPU 数,
+        // 生产容量按压测结果经环境变量调整
+        'worker_num' => (int)env('SWOOLE_WORKER_NUM', swoole_cpu_num()),
+        'options'    => [
+            'package_max_length' => 20 * 1024 * 1024,
+            'buffer_output_size' => 10 * 1024 * 1024,
         ],
     ],
     'websocket'  => [
         'enable'        => true,
+        'route'         => false, // 与 v3 一致:任意路径均可完成握手,不走路由调度
         'handler'       => Manager::class,
-        'parser'        => Parser::class,
-        'ping_interval' => 25000,//ping频率
-        'ping_timeout'  => 60000,//没有ping后退出毫秒数
+        'ping_interval' => 25000, // ping频率(语义保留,心跳踢人由 Manager 每连接定时器实现)
+        'ping_timeout'  => (int)env('SWOOLE_PING_TIMEOUT', 60000), // 没有ping后退出毫秒数(env 化供测试实例覆盖)
         'room'          => [
             'type'  => 'table',
             'table' => [
@@ -80,15 +77,11 @@ return is_win() ? [] : [
         ],
         //自定义连接池
     ],
-    'coroutine'  => [
-        'enable' => false,
-        'flags'  => SWOOLE_HOOK_ALL | SWOOLE_HOOK_CURL,
-    ],
     'tables'     => [//高性能内存数据库
         'user'   => [
             'size'    => 2048 * 50,
             'columns' => [
-                ['name' => 'fd', 'type' => Table::TYPE_INT],
+                ['name' => 'fd', 'size' => 64, 'type' => Table::TYPE_STRING],
                 ['name' => 'type', 'size' => 1024, 'type' => Table::TYPE_STRING],
                 ['name' => 'user_id', 'type' => Table::TYPE_INT],
                 ['name' => 'to_user_id', 'type' => Table::TYPE_INT],
@@ -105,12 +98,4 @@ return is_win() ? [] : [
             'CRMEB_CHAT' => [],
         ],
     ],
-    //每个worker里需要预加载以共用的实例
-    'concretes'  => [],
-    //重置器
-    'resetters'  => [],
-    //每次请求前需要清空的实例
-    'instances'  => [],
-    //每次请求前需要重新执行的服务
-    'services'   => [],
 ];

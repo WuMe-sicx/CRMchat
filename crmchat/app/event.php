@@ -21,10 +21,14 @@ return [
         'HttpEnd' => [],
         'LogLevel' => [],
         'LogWrite' => [],
-        'swoole.task' => [\crmeb\listeners\SwooleTaskListen::class],//异步任务 事件
-        'swoole.init' => [\crmeb\listeners\InitSwooleLockListen::class],//swoole 初始化事件
-        'swoole.start' => [\crmeb\listeners\SwooleStartListen::class],//swoole 启动事件
-        'swoole.shutDown' => [\crmeb\listeners\SwooleShutdownListen::class],//swoole 停止事件
+        // think-swoole 4.x 只触发 init/workerStart/message/beforeWorkerStop:
+        // v3 的 swoole.task 通道已由 SwooleTaskService 直推替代;
+        // swoole.start(启动清理房间)迁至 swoole.init;swoole.shutDown(清定时器)迁至 beforeWorkerStop
+        'swoole.init' => [
+            \crmeb\listeners\InitSwooleLockListen::class,//swoole 初始化事件
+            \crmeb\listeners\SwooleStartListen::class,//启动时重置房间数据(原 swoole.start)
+        ],
+        'swoole.beforeWorkerStop' => [\crmeb\listeners\SwooleShutdownListen::class],//worker 停止清理定时器(原 swoole.shutDown)
         'swoole.workerStart' => [\app\webscoket\SwooleWorkerStart::class],//socket 启动事件
         'swoole.websocket.user' => [\app\webscoket\handler\UserHandler::class],//socket 用户调用事件
         'swoole.websocket.admin' => [\app\webscoket\handler\AdminHandler::class],//socket 后台事件

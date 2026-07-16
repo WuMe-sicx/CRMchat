@@ -37,7 +37,7 @@ trait JwtAuthModelTrait
     {
         $key = Env::get('app.app_key') ?: Env::get('app_key', 'default');
         if (strlen((string)$key) < 32) {
-            throw new UnexpectedValueException('APP_KEY 未配置或长度不足 32 字节,无法进行 JWT 签名/校验;请在 .env 配置足长 APP_KEY(如 openssl rand -hex 32 生成)');
+            throw new UnexpectedValueException('APP_KEY 未配置或长度不足 32 字节,无法进行 JWT 签名/校验;请在 .env 配置 APP_KEY(建议 openssl rand -hex 16 生成 32 字节,可同时满足 Encrypter 的精确长度要求)');
         }
         return $key;
     }

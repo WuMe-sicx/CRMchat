@@ -15,27 +15,21 @@ namespace app\webscoket;
 
 
 use crmeb\interfaces\ListenerInterface;
-use Swoole\Server;
 use Swoole\Timer;
-use think\Config;
-use think\swoole\App;
+use think\App;
 
 /**
+ * think-swoole 4.x 下 swoole.workerStart 事件的参数为进程名字符串(如 "http server #0"),
+ * 不再注入 Swoole\Server / think\swoole\App:
+ * - Task_N 定时任务:只需一个进程执行,固定在首个 http worker(v3 为 worker 0,语义一致);
+ * - 心跳踢人:v4 无法跨 worker 枚举连接,已移入 Manager 的每连接定时器;
+ * - Ping 注册表清理:v3 在每 worker 首次构造 Ping 时执行,v4 改为每个 http worker 启动时执行。
+ *
  * Class SwooleWorkerStart
  * @package app\webscoket
  */
 class SwooleWorkerStart implements ListenerInterface
 {
-
-    /**
-     * @var \Swoole\WebSocket\Server
-     */
-    protected $server;
-
-    /**
-     * @var Config
-     */
-    protected $config;
 
     /**
      * 定时器执行间隔(毫秒)
@@ -44,84 +38,61 @@ class SwooleWorkerStart implements ListenerInterface
     protected $interval = 2000;
 
     /**
-     * SwooleWorkerStart constructor.
-     * @param Server $server
-     * @param Config $config
+     * @var App
      */
-    public function __construct(Server $server, Config $config)
+    protected $app;
+
+    public function __construct(App $app)
     {
-        $this->server = $server;
-        $this->config = $config;
+        $this->app = $app;
     }
 
     /**
-     * @param $event
+     * @param string $event 进程名
      */
     public function handle($event): void
     {
-        if (0 == $this->server->worker_id) {
-            $this->timer($event);
+        if (!is_string($event) || !str_starts_with($event, 'http server')) {
+            return;
         }
-        if ($this->server->worker_id == ($this->config->get('swoole.server.options.worker_num')) && $this->config->get('swoole.websocket.enable', false)) {
-            $this->ping();
+        // 供 worker 退出清理(SwooleShutdownListen)定位本 worker 的连接前缀
+        $this->app->instance('swoole.process_name', $event);
+        try {
+            /** @var Ping $pingService */
+            $pingService = $this->app->make(Ping::class);
+            $pingService->destroy();
+        } catch (\Throwable $e) {
+            // Redis 不可用时保持 v3 的容错语义:记日志、不阻断 worker 启动
+            $this->app->log->error('Ping 注册表启动清理失败:' . $e->getMessage());
+        }
+        if ($event === 'http server #0') {
+            $this->timer();
         }
     }
 
     /**
-     *
+     * 开启 Task_N 定时器(与 v3 的 worker 0 定时器语义一致)。
+     * Timer 回调无 Sandbox 快照,首个请求后全局容器实例被 Sandbox 闭包接管,
+     * 任何 app()/Facade(含 event() 助手)都会抛 "app object has not been initialized"
+     * —— 必须经 Manager::runInSandbox 在沙箱内派发,任务监听器内部才能照常使用容器与门面
      */
-    protected function ping()
+    protected function timer()
     {
-        /**
-         * @var $pingService Ping
-         */
-        $pingService = app()->make(Ping::class);
-        $server = $this->server;
-        $timeout = intval($this->config->get('swoole.websocket.ping_timeout', 60000) / 1000);
-        Timer::tick(1500, function (int $timer_id) use (&$server, &$pingService, $timeout) {
-            $nowTime = time();
-            foreach ($server->connections as $fd) {
-                if ($server->isEstablished($fd)) {
-                    $last = $pingService->getLastTime($fd);
-                    if ($last && ($nowTime - $last) > $timeout) {
-                        $server->push($fd, json_encode(['type' => 'timeout']));
-                        $server->close($fd);
-                    }
-                }
-            }
-        });
-    }
-
-    /**
-     * 开启定时器
-     */
-    protected function timer(App $app)
-    {
-        //开启定时器
         $last = time();
         $task = [6 => $last, 10 => $last, 30 => $last, 60 => $last, 180 => $last, 300 => $last];
-        $this->timer = Timer::tick($this->interval, function () use (&$task, $app) {
-            try {
+        /** @var \think\swoole\Manager $manager */
+        $manager = $this->app->make(\think\swoole\Manager::class);
+        Timer::tick($this->interval, function () use (&$task, $manager) {
+            $manager->runInSandbox(function (\think\Event $event) use (&$task) {
                 $now = time();
-                event('Task_2');
+                $event->trigger('Task_2');
                 foreach ($task as $sec => $time) {
                     if ($now - $time >= $sec) {
-                        event('Task_' . $sec);
+                        $event->trigger('Task_' . $sec);
                         $task[$sec] = $now;
                     }
                 }
-            } catch (\Throwable $e) {
-                $app->log->error($e->getMessage());
-            }
+            });
         });
     }
-
-    /**
-     * @param App $app
-     */
-    public function configMysql(App $app)
-    {
-
-    }
-
 }

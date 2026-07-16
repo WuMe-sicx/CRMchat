@@ -11,9 +11,10 @@
 
 namespace crmeb\services;
 
-use Swoole\Server;
+use app\webscoket\Manager;
 use think\App;
 use think\facade\Log;
+use think\swoole\Websocket;
 
 /**
  * 异步任务
@@ -22,11 +23,6 @@ use think\facade\Log;
  */
 class SwooleTaskService
 {
-
-    /**
-     * @var Server
-     */
-    protected $server;
 
     /**
      * 任务类型
@@ -59,11 +55,6 @@ class SwooleTaskService
     protected $type;
 
     /**
-     * @var static
-     */
-    protected static $instance;
-
-    /**
      * SwooleTaskService constructor.
      * @param string|null $taskType
      * @param App|null $app
@@ -73,7 +64,6 @@ class SwooleTaskService
         if ($taskType) {
             $this->taskType = $taskType;
         }
-        $this->server = $app ? $app->make('swoole.server') : app('swoole.server');
     }
 
     /**
@@ -133,35 +123,62 @@ class SwooleTaskService
 
     /**
      * 执行任务
+     *
+     * think-swoole 4.x 适配:v3 经 task worker + swoole.task 事件(SwooleTaskListen::message)
+     * 中转推送;v4 无 task worker,改为直接按原 message 语义解析目标 fd 并经
+     * Websocket/Pusher 推送(跨 worker 走进程间通道,目标不在线时静默丢弃,
+     * 等价于 v3 的 isEstablished 判断)。载荷与判定逻辑与 SwooleTaskListen 逐行对应。
      */
     public function push()
     {
+        // 先快照本次调用的全部参数:v4 直推路径包含 Redis/ipc 协程让出点,
+        // 快照 + finally 复位保证同 worker 并发协程间不串状态
+        $to = $this->to;
+        $except = $this->except ?? [];
+        $data = $this->data;
+        $type = $this->type;
         try {
-            $this->server->task([
-                'type' => $this->taskType,
-                'data' => [
-                    'except' => $this->except,
-                    'data' => $this->data,
-                    'user_id' => $this->to,
-                    'type' => $this->type,
-                ]
-            ]);
-            $this->reset();
+            $userId = is_array($to) ? $to : [$to];
+            $payload = json_encode($data);
+            $targets = [];
+            if (!count($userId) && $type != 'user') {
+                $fds = Manager::userFd(0);
+                foreach ($fds as $fd) {
+                    if (!in_array($fd, $except)) {
+                        $targets[] = (string)$fd;
+                    }
+                }
+            } else {
+                foreach ($userId as $id) {
+                    $fds = Manager::userFd($type, $id);
+                    foreach ($fds as $fd) {
+                        if (!in_array($fd, $except)) {
+                            $targets[] = (string)$fd;
+                        }
+                    }
+                }
+            }
+            if ($targets) {
+                /** @var Websocket $websocket */
+                $websocket = app()->make(Websocket::class);
+                $websocket->to(array_unique($targets))->push($payload);
+            }
         } catch (\Throwable $e) {
             Log::error('任务执行失败,失败原因:' . $e->getMessage());
+        } finally {
+            $this->reset();
         }
     }
 
     /**
      * 实例化
+     * v4 适配:每次返回新实例。v3 的进程级单例在 task() 单次同步调用下安全,
+     * 但 v4 直推路径含协程让出点,共享可变单例会在并发协程间串 type/to/data 状态
      * @return static
      */
     public static function instance(string $taskType = null, App $app = null)
     {
-        if (is_null(self::$instance)) {
-            self::$instance = new static($taskType, $app);
-        }
-        return self::$instance;
+        return new static($taskType, $app);
     }
 
     /**
@@ -170,8 +187,9 @@ class SwooleTaskService
      */
     public static function kefu(App $app = null)
     {
-        self::instance(null, $app)->type = __FUNCTION__;
-        return self::instance();
+        $service = self::instance(null, $app);
+        $service->type = __FUNCTION__;
+        return $service;
     }
 
     /**
@@ -180,8 +198,9 @@ class SwooleTaskService
      */
     public static function admin(App $app = null)
     {
-        self::instance(null, $app)->type = __FUNCTION__;
-        return self::instance();
+        $service = self::instance(null, $app);
+        $service->type = __FUNCTION__;
+        return $service;
     }
 
     /**
@@ -190,8 +209,9 @@ class SwooleTaskService
      */
     public static function user(App $app = null)
     {
-        self::instance(null, $app)->type = __FUNCTION__;
-        return self::instance();
+        $service = self::instance(null, $app);
+        $service->type = __FUNCTION__;
+        return $service;
     }
 
 

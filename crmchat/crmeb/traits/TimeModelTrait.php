@@ -26,10 +26,13 @@ trait TimeModelTrait
 
     /**
      * 设置时间查询字段
+     * TP8 迁移适配:原名 setTimeField 与 think-orm 3.x 新增的
+     * think\Model::setTimeField($createTime, $updateTime) 签名冲突导致模型加载致命错误,
+     * 重命名避让(全仓无调用点,零行为影响)
      * @param string $timeField
      * @return $this
      */
-    public function setTimeField(string $timeField)
+    public function setTimeSearchField(string $timeField)
     {
         $this->timeField = $timeField;
         return $this;
