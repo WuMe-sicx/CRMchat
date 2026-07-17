@@ -285,27 +285,28 @@ abstract class BaseUpload extends BaseStorage
      */
     protected function getFileHeaders(string $url, $isData = true)
     {
-        stream_context_set_default(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false]]);
         $header['size'] = 0;
         $header['type'] = 'image/jpeg';
         if (!$isData) {
             return $header;
         }
+        $url = str_replace('\\', '/', $url);
+        //本地文件直接读盘,避免对自身发起 HTTP 回环(php -S 单线程下会自死锁)
+        $localFile = public_path() . ltrim(parse_url($url, PHP_URL_PATH) ?: '', '/');
+        if (is_file($localFile)) {
+            $header['size'] = filesize($localFile);
+            $header['type'] = mime_content_type($localFile) ?: 'image/jpeg';
+            return $header;
+        }
         try {
-            $headerArray = get_headers(str_replace('\\', '/', $url), true);
-            if (!isset($headerArray['Content-Length'])) {
-                $header['size'] = 0;
-            }
-            if (!isset($headerArray['Content-Type'])) {
-                $header['type'] = 'image/jpeg';
-            }
-            if (is_array($headerArray['Content-Length']) && count($headerArray['Content-Length']) == 2) {
-                $header['size'] = $headerArray['Content-Length'][1];
-            }
-            if (is_array($headerArray['Content-Type']) && count($headerArray['Content-Type']) == 2) {
-                $header['type'] = $headerArray['Content-Type'][1];
-            }
-        } catch (\Exception $e) {
+            $context = stream_context_create(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false]]);
+            $headerArray = get_headers($url, true, $context);
+            //重定向时头字段为数组,取最后一跳
+            $length = $headerArray['Content-Length'] ?? 0;
+            $type = $headerArray['Content-Type'] ?? '';
+            $header['size'] = (int)(is_array($length) ? end($length) : $length);
+            $header['type'] = (is_array($type) ? end($type) : $type) ?: 'image/jpeg';
+        } catch (\Throwable $e) {
         }
         return $header;
     }

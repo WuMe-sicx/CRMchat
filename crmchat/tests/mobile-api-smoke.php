@@ -75,11 +75,8 @@ $REDIS_CLI = getenv('REDIS_CLI') ?: 'redis-cli'; // 信任模型同 smoke-boot.s
 $pass = 0; $fail = 0; $fatal = []; $knownDead = []; $covered = []; $cleanupFail = 0;
 const PHP_ERROR_PATTERN = '/must be of type|Call to undefined|Too few arguments|Undefined array key|Undefined property|Undefined variable|Attempt to read property|Unsupported operand|Cannot use|Cannot access|not found|not exists|does not exist|A non-numeric value|Cannot redeclare|type error|TypeError/i';
 // 已知存量致命(git 初始导入 5aec898 即如此;行为冻结只记录不修,追踪 issue 另开)。
-// setCache 用 postMore 关联数组模式却按位置列表解构,$key 永远取不到——TP6/PHP7 报
-// "Undefined offset: 0"(notice 转异常),PHP8 改称 "Undefined array key 0",同一冻结特征。
-$KNOWN_DEAD = [
-    'POST api/mobile/service/cache' => ['desc' => 'setCache postMore 解构错位,自初始导入即不可用', 'expect' => '/Undefined (array key|offset)\s*:?\s*0/'],
-];
+// setCache 解构错位已随 #80(finding #30)修复,KNOWN_DEAD 现为空,机制保留备后用。
+$KNOWN_DEAD = [];
 
 function req(string $method, string $path, ?array $body = null, array $opts = []): array
 {
@@ -448,8 +445,10 @@ assert_true('cache 默认值为空数组', is_object($cv) && (array)($cv->value 
 $rawCache = $pdo->prepare("select result from {$PREFIX}cache where `key`=?");
 $rawCache->execute([$cacheKey]);
 assert_true('cache 默认值落库为 JSON 串', $rawCache->fetchColumn() === '[]');
-// setCache 存量致命:postMore 关联数组按位置解构,$key 永远缺失(初始导入即如此,冻结)
-check('POST service/cache (存量致命)', req('POST', 'api/mobile/service/cache', ['key' => $cacheKey, 'value' => ['a' => 'b']]), 200, ['dead' => 'POST api/mobile/service/cache']);
+// setCache 解构错位已随 #80(finding #30)修复:写入应 200,回读应取到写入值
+check('POST service/cache 写入(#30 修复后应 200)', req('POST', 'api/mobile/service/cache', ['key' => $cacheKey, 'value' => ['a' => 'b']]));
+$cv2 = check('GET service/cache/:key 回读写入值', req('GET', "api/mobile/service/cache/$cacheKey"));
+assert_true('cache 回读值与写入一致', is_object($cv2) && (array)($cv2->value ?? null) == ['a' => 'b']);
 
 // —— 聊天记录(getRecord:钉死 kefu_id=K,规避库内其它在线客服的随机派单)——
 $rec = check('GET user/record 已知uid', req('GET', "api/mobile/user/record?uid=$mUid&kefu_id=$kSid&limit=10&idTo=0"));
@@ -459,6 +458,14 @@ foreach (['to_user_id', 'is_tourist', 'uid', 'user_id', 'site_name', 'nickname',
 assert_true('record 派单钉死到种子客服K', is_object($rec) && (int)$rec->to_user_id === $kUserId, 'to_user_id=' . var_export($rec->to_user_id ?? null, true));
 assert_true('record 非游客', is_object($rec) && (int)$rec->is_tourist === 0);
 
+// #55 回归:带新 avatar 重连(getRecord 头像变更分支修复前把 nickname 误赋为头像 URL)
+$newAvatar = "/statics/system/{$T}_ava.png";
+check('GET user/record 带新 avatar 重连(#55)', req('GET', "api/mobile/user/record?uid=$mUid&kefu_id=$kSid&limit=10&idTo=0&avatar=" . urlencode($newAvatar)));
+$nrow = $pdo->prepare("select nickname, avatar from {$PREFIX}chat_user where appid=? and uid=?");
+$nrow->execute([$appid, $mUid]);
+$nv = $nrow->fetch(PDO::FETCH_ASSOC);
+assert_true('avatar 已更新且 nickname 未被覆写为 URL(#55)', $nv && $nv['avatar'] === $newAvatar && $nv['nickname'] === "{$T}用户M", var_export($nv, true));
+
 // 游客请求携带唯一 nickname 标记(createUser 原样落库):清理按标记反查,不依赖本响应成功
 $rec2 = check('GET user/record 游客自动建号', req('GET', "api/mobile/user/record?kefu_id=$kSid&limit=10&idTo=0&nickname=" . urlencode($TOURIST_NICK)));
 assert_true('游客路径 is_tourist=1', is_object($rec2) && (int)$rec2->is_tourist === 1);
@@ -466,7 +473,7 @@ $trow = $pdo->prepare("select is_tourist from {$PREFIX}chat_user where appid=? a
 $trow->execute([$appid, $TOURIST_NICK]);
 assert_true('游客 chat_user 行已建(按标记反查)且 is_tourist=1', (string)$trow->fetchColumn() === '1');
 
-// —— 上传(swoole-only:php -S 会自死锁)——
+// —— 上传(#29 修复前 getFileHeaders 回环请求自身,php -S 单线程必自死锁)——
 $png = sys_get_temp_dir() . "/{$T}.png";
 $im = imagecreatetruecolor(2, 2); imagepng($im, $png); imagedestroy($im);
 on_cleanup('删除临时 PNG', fn() => @unlink($png));
@@ -476,6 +483,37 @@ $attName = $upData->name ?? '';
 $attStmt = $pdo->prepare("select count(*) from {$PREFIX}system_attachment where name=? and module_type=2");
 $attStmt->execute([$attName]);
 assert_true('上传附件已落库(按响应 name 定位)', (int)$attStmt->fetchColumn() === 1, "name=$attName");
+
+// #29 回归:php -S 单线程下上传不死锁(自拉临时实例,共享同一 DB/Redis,附件由水位差集回收)
+$phpsPort = 18000 + random_int(100, 999);
+$phpsProc = proc_open(
+    ['php', '-S', "127.0.0.1:$phpsPort", '-t', 'public', 'public/router.php'],
+    [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+    $phpsPipes, $ROOT
+);
+$phpsUp = false;
+for ($i = 0; $i < 50 && !$phpsUp; $i++) {
+    if ($fp = @fsockopen('127.0.0.1', $phpsPort, $errno, $errstr, 0.2)) { fclose($fp); $phpsUp = true; }
+    else usleep(100000);
+}
+if (!$phpsUp) {
+    assert_true('php -S 临时实例可启动', false, "port=$phpsPort");
+} else {
+    $ch = curl_init("http://127.0.0.1:$phpsPort/api/mobile/service/upload");
+    curl_setopt_array($ch, [
+        CURLOPT_CUSTOMREQUEST => 'POST',
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HTTPHEADER => ['Authori-zation: Bearer ' . $TOKEN],
+        CURLOPT_POSTFIELDS => ['file' => new CURLFile($png, 'image/png', "{$T}_phps.png")],
+        CURLOPT_TIMEOUT => 20, // 修复前:回环自死锁,此处必超时
+    ]);
+    $phpsRaw = curl_exec($ch);
+    curl_close($ch);
+    $phpsJson = json_decode((string)$phpsRaw);
+    assert_true('php -S 下上传不死锁(#29)', is_object($phpsJson) && (int)($phpsJson->status ?? 0) === 200, 'raw=' . mb_substr((string)$phpsRaw, 0, 80));
+}
+proc_terminate($phpsProc);
+proc_close($phpsProc);
 
 // Timer 欢迎语路径在 1 秒后触发(种子客服 welcome_words 为空应零写入);等待其落定再进入清理,
 // 使"零残留"断言覆盖异步路径

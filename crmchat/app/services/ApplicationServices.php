@@ -67,8 +67,8 @@ class ApplicationServices extends BaseServices
     public function getFormRule(array $data = [])
     {
         return [
-            FormBuilder::frameImage('icon', '应用图标', $this->url('admin/widget.images/index', ['fodder' => 'icon'], true), $data['value'])
-                ->icon('ios-image')->width('950px')->height('420px')->info($data['desc'])->col(13)->required(),
+            FormBuilder::frameImage('icon', '应用图标', $this->url('admin/widget.images/index', ['fodder' => 'icon'], true), $data['icon'] ?? '')
+                ->icon('ios-image')->width('950px')->height('420px')->info($data['introduce'] ?? '')->col(13)->required(),
             FormBuilder::input('name', '应用名称', $data['name'] ?? '')->required(),
             FormBuilder::textarea('introduce', '应用简介', $data['introduce'] ?? ''),
         ];

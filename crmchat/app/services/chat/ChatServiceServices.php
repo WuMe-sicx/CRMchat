@@ -13,7 +13,6 @@ namespace app\services\chat;
 
 
 use app\dao\chat\ChatServiceDao;
-use app\jobs\WelcomeWords;
 use app\services\ApplicationServices;
 use app\services\system\config\SystemConfigServices;
 use crmeb\basic\BaseServices;
@@ -197,7 +196,7 @@ class ChatServiceServices extends BaseServices
             }
             if (isset($user['avatar']) && $user['avatar'] && $user['avatar'] != $userInfo->avatar) {
                 $save = true;
-                $userInfo->nickname = $user['avatar'];
+                $userInfo->avatar = $user['avatar'];
             }
             if ($save) {
                 $userInfo->save();

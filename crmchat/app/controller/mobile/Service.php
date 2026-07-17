@@ -104,7 +104,7 @@ class Service extends AuthController
         [$key, $value] = $this->request->postMore([
             ['key', ''],
             ['value', []],
-        ]);
+        ], true);
         if (!$key) {
             return $this->fail('key必须存在');
         }
