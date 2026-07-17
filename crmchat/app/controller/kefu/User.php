@@ -497,6 +497,11 @@ class User extends AuthController
         $data['appid'] = $this->kefuInfo['appid'];
         $data['user_id'] = $this->kefuInfo['user_id'];
         $data['add_time'] = time();
+        // PHP 8.2 兼容:数组 other 直存触发 Array to string conversion 警告转异常(PHP 7 为 notice,
+        // 原版写入 'Array' 垃圾串);对齐 WS 写入口径(BaseHandler 数组 json_encode、空置 '')
+        if (is_array($data['other'])) {
+            $data['other'] = $data['other'] ? json_encode($data['other']) : '';
+        }
         $res = $recordServices->save($data);
 
         if (!$res) {

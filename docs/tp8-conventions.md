@@ -64,6 +64,10 @@
 - 禁止循环内查询(N+1):列表关联数据用模型 `with()` 预载或 `whereIn` 批查(③期查询效率审查 #10 的重点靶)。
 - 分页用 think-orm 自带 `paginate()` ✅,不手写 limit/count 组合。
 - 模型事件用 `onBeforeXxx/onAfterXxx` 静态方法 ✅;软删除用 `think\model\concern\SoftDelete` trait ✅。
+- **数组直存陷阱(实测核实)**:非 json 声明字段传数组给 `save()/update()` 会裸绑到 PDO 触发
+  "Array to string conversion"——PHP 7 是 notice(写入 `'Array'` 垃圾串),PHP 8 升级为 warning
+  经 TP 错误处理器转异常直接 400(①-4 的 kefu savelog 即此雷)。数组值入库必须显式
+  `json_encode`(或模型声明 `$json`),读侧核对既有 getter 的解码假设。
 - **表结构冻结、索引放行**:任何索引变更走 SQL 变更文件记录,禁止改表/改字段(spec 0001)。
 
 ## 7. 中间件 〔中间件〕
