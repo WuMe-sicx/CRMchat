@@ -523,6 +523,10 @@ if (!$phpsUp) {
     curl_close($ch);
     $phpsJson = json_decode((string)$phpsRaw);
     assert_true('php -S 下上传不死锁(#29)', is_object($phpsJson) && (int)($phpsJson->status ?? 0) === 200, 'raw=' . mb_substr((string)$phpsRaw, 0, 80));
+    //落库断言兼身份证明:端口被第三方抢占时不会有本库附件行,fail-loud
+    $phpsName = $phpsJson->data->name ?? '';
+    $attStmt->execute([$phpsName]);
+    assert_true('php -S 上传附件已落库', $phpsName !== '' && (int)$attStmt->fetchColumn() === 1, "name=$phpsName");
 }
 proc_terminate($phpsProc);
 proc_close($phpsProc);
