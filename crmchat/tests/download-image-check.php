@@ -67,6 +67,14 @@ try {
     ok('异常消息脱敏 query', !str_contains($e->getMessage(), 'SECRETTOKEN'), $e->getMessage());
 }
 
+// 6. 超出大小上限即中止传输(按已收字节计数,不依赖 Content-Length;follow.png≈31KB > 10B)
+try {
+    $svc()->maxBytes(10)->downloadImage($pngUrl);
+    ok('超限响应被中止', false, '未抛异常');
+} catch (\Throwable $e) {
+    ok('超限响应被中止', str_contains($e->getMessage(), '大小上限'), $e->getMessage());
+}
+
 FileService::delDir($dir);
 ok('检查目录已清理', !is_dir($dir));
 

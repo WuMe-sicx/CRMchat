@@ -40,9 +40,21 @@ class DownloadImageService
     const IMAGE_EXT = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp'];
 
     /**
-     * 响应大小上限(字节):水印图不应超过 10MB,防异常源撑爆磁盘
+     * 响应大小上限(字节):水印图不应超过 10MB,防异常源耗尽内存/磁盘
+     * @var int
      */
-    const MAX_BYTES = 10 * 1024 * 1024;
+    protected $maxBytes = 10 * 1024 * 1024;
+
+    /**
+     * 覆盖大小上限(检查脚本用小上限验证中止路径)
+     * @param int $maxBytes
+     * @return $this
+     */
+    public function maxBytes(int $maxBytes)
+    {
+        $this->maxBytes = $maxBytes;
+        return $this;
+    }
 
     /**
      * 下载远程图片到本地,返回可直接 is_file 的绝对路径
@@ -65,12 +77,37 @@ class DownloadImageService
         if (!is_dir($dir) && !mkdir($dir, 0777, true) && !is_dir($dir)) {
             throw new \RuntimeException('创建下载目录失败:' . $dir);
         }
-        $content = HttpService::getRequest($url, [], false, 30);
-        if ($content === false || $content === '') {
-            throw new \RuntimeException('远程图片下载失败:' . $this->redactUrl($url));
-        }
-        if (strlen($content) > self::MAX_BYTES) {
+        //流式下载,按已收字节实时截断(不信 Content-Length,chunked 同样受限),
+        //超限即中止传输,防超大/无限响应在检查前耗尽内存(HttpService 为全量缓冲,不可复用)
+        $content = '';
+        $overflow = false;
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_MAXREDIRS => 3,
+            //重定向也只允许 http/https,防跳转到 file:// 等本地协议
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_TIMEOUT => 30,
+            //与 HttpService 既有语义一致(自签名对象存储)
+            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => false,
+            CURLOPT_WRITEFUNCTION => function ($ch, string $chunk) use (&$content, &$overflow): int {
+                if (strlen($content) + strlen($chunk) > $this->maxBytes) {
+                    $overflow = true;
+                    return 0; //返回值≠块长即中止传输
+                }
+                $content .= $chunk;
+                return strlen($chunk);
+            },
+        ]);
+        $curlOk = curl_exec($ch);
+        curl_close($ch);
+        if ($overflow) {
             throw new \RuntimeException('远程图片超出大小上限:' . $this->redactUrl($url));
+        }
+        if ($curlOk === false || $content === '') {
+            throw new \RuntimeException('远程图片下载失败:' . $this->redactUrl($url));
         }
         //必须是可解码图片:落盘目录 web 可达,拒绝任意内容(如脚本)借图片名落入 public
         $imgInfo = @getimagesizefromstring($content);

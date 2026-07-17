@@ -209,7 +209,9 @@ class ApplicationServices extends BaseServices
             if (!$userInfo) {
                 throw new AuthException('创建用户失败');
             }
-            $redis->set($appid . '-' . $uid, $userInfo->toArray(), 86400);
+            //创建分支不发布缓存:并发撞键时 INSERT 获胜方持有的旧模型可能晚于撞键方的
+            //UPDATE 写入同一 key,造成 DB/缓存最长 24h 不一致;本 key 唯一读方是上方
+            //cache-miss 短路,下次请求走"已存在用户"路径统一 update+缓存,只多一次 DB 读
         }
         return $userInfo->toArray();
     }
