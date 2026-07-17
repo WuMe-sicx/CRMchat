@@ -47,15 +47,19 @@ class DownloadImageService
             $name = 'download_image_' . md5($url) . '.' . $ext;
         }
         $dir = public_path() . 'uploads/' . trim($this->path, '/');
-        if (!is_dir($dir) && !mkdir($dir, 0777, true)) {
+        //并发 mkdir 竞态:失败后目录已被别人建好视为成功
+        if (!is_dir($dir) && !mkdir($dir, 0777, true) && !is_dir($dir)) {
             throw new \RuntimeException('创建下载目录失败:' . $dir);
         }
         $content = HttpService::getRequest($url, [], false, 30);
         if ($content === false || $content === '') {
             throw new \RuntimeException('远程图片下载失败:' . $url);
         }
+        //先写临时文件再 rename,避免并发/中断读到半个文件
         $file = $dir . '/' . $name;
-        if (file_put_contents($file, $content) === false) {
+        $tmp = $file . '.' . uniqid('dl', true) . '.tmp';
+        if (file_put_contents($tmp, $content) === false || !rename($tmp, $file)) {
+            @unlink($tmp);
             throw new \RuntimeException('远程图片保存失败:' . $file);
         }
         return ['path' => $file, 'name' => $name];

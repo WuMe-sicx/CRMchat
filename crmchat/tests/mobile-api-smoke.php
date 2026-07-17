@@ -485,7 +485,14 @@ $attStmt->execute([$attName]);
 assert_true('上传附件已落库(按响应 name 定位)', (int)$attStmt->fetchColumn() === 1, "name=$attName");
 
 // #29 回归:php -S 单线程下上传不死锁(自拉临时实例,共享同一 DB/Redis,附件由水位差集回收)
-$phpsPort = 18000 + random_int(100, 999);
+// 端口先探占用再绑定,防撞上他人服务导致误测
+$phpsPort = 0;
+for ($i = 0; $i < 5 && !$phpsPort; $i++) {
+    $cand = 18000 + random_int(100, 999);
+    if ($fp = @fsockopen('127.0.0.1', $cand, $errno, $errstr, 0.2)) { fclose($fp); continue; }
+    $phpsPort = $cand;
+}
+if (!$phpsPort) throw new RuntimeException('php -S 候选端口连续 5 次被占用');
 $phpsProc = proc_open(
     ['php', '-S', "127.0.0.1:$phpsPort", '-t', 'public', 'public/router.php'],
     [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],

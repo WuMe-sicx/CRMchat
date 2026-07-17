@@ -292,9 +292,11 @@ abstract class BaseUpload extends BaseStorage
             return $header;
         }
         $url = str_replace('\\', '/', $url);
-        //本地文件直接读盘,避免对自身发起 HTTP 回环(php -S 单线程下会自死锁)
-        $localFile = public_path() . ltrim(parse_url($url, PHP_URL_PATH) ?: '', '/');
-        if (is_file($localFile)) {
+        //本地文件直接读盘,避免对自身发起 HTTP 回环(php -S 单线程下会自死锁);
+        //realpath 圈禁在 public 根内,防 .. 穿越与符号链接外逃
+        $publicRoot = realpath(public_path());
+        $localFile = realpath(public_path() . ltrim(parse_url($url, PHP_URL_PATH) ?: '', '/'));
+        if ($publicRoot && $localFile && str_starts_with($localFile, $publicRoot . DIRECTORY_SEPARATOR) && is_file($localFile)) {
             $header['size'] = filesize($localFile);
             $header['type'] = mime_content_type($localFile) ?: 'image/jpeg';
             return $header;
@@ -308,8 +310,9 @@ abstract class BaseUpload extends BaseStorage
             $header['size'] = (int)(is_array($length) ? end($length) : $length);
             $header['type'] = (is_array($type) ? end($type) : $type) ?: 'image/jpeg';
         } catch (\Throwable $e) {
-            //取不到远程头按默认值返回(与原行为一致),但不静默
-            Log::warning('getFileHeaders 获取远程文件头失败:' . $url . ' - ' . $e->getMessage());
+            //取不到远程头按默认值返回(与原行为一致),但不静默;只记 host+path,防预签名 query 凭证进日志
+            $u = parse_url($url);
+            Log::warning('getFileHeaders 获取远程文件头失败:' . ($u['host'] ?? '') . ($u['path'] ?? '') . ' - ' . $e->getMessage());
         }
         return $header;
     }

@@ -19,16 +19,24 @@ namespace crmeb\services;
 class FileService
 {
     /**
-     * 递归删除目录
+     * 递归删除目录(不跟随符号链接,防越界删除;scandir 覆盖隐藏文件)
      * @param string $dirName
      */
     public static function delDir(string $dirName)
     {
+        if (is_link($dirName)) {
+            @unlink($dirName);
+            return;
+        }
         if (!is_dir($dirName)) {
             return;
         }
-        foreach (glob(rtrim($dirName, '/') . '/*') ?: [] as $file) {
-            is_dir($file) ? self::delDir($file) : @unlink($file);
+        foreach (scandir($dirName) ?: [] as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+            $path = rtrim($dirName, '/') . '/' . $item;
+            is_dir($path) && !is_link($path) ? self::delDir($path) : @unlink($path);
         }
         @rmdir($dirName);
     }

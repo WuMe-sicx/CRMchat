@@ -46,13 +46,16 @@ ALTER TABLE `eb_chat_service_dialogue_record` ADD KEY `idx_user_id` (`user_id`,`
 ALTER TABLE `eb_chat_service_dialogue_record` ADD KEY `idx_to_user_type` (`to_user_id`,`type`,`user_id`);
 -- 工作台会话/客户列表(#60):等值 user_id + update_time 有序,消除全表扫与 filesort
 ALTER TABLE `eb_chat_service_record` ADD KEY `idx_user_update` (`user_id`,`update_time`);
--- 开会话 uid 查询 + 并发插重复用户 DB 兜底(#45/#63):先去重(保留最早 id)再加唯一约束
+-- 开会话 uid 查询 + 并发插重复用户 DB 兜底(#45/#63):先去重(保留最早 id,与现读路径胜者一致)再加唯一约束。
+-- 注意:重复行为 #45 竞态孪生行;若生产库存在被删行挂有消息/会话子记录,应先按 #45 把子记录
+-- user_id 重映射到保留行再执行(本仓库各环境实测 0 重复组,语句空跑)。
 DELETE a FROM `eb_chat_user` a JOIN `eb_chat_user` b ON a.`uid` = b.`uid` AND a.`appid` = b.`appid` AND a.`id` > b.`id`;
 ALTER TABLE `eb_chat_user` ADD UNIQUE KEY `uni_uid_appid` (`uid`,`appid`);
 -- 仪表盘 4×COUNT + 2×GROUP BY(#64)
 ALTER TABLE `eb_chat_user` ADD KEY `idx_tourist_ctime` (`is_tourist`,`create_time`);
--- 转接查询命中 + 并发插重复绑定 DB 兜底(#45;列序按 #63:转接查询无 type 条件,binding_id 必须在前缀)
-DELETE a FROM `eb_auxiliary` a JOIN `eb_auxiliary` b ON a.`appid` = b.`appid` AND a.`binding_id` = b.`binding_id` AND a.`type` = b.`type` AND a.`id` > b.`id`;
+-- 转接查询命中 + 并发插重复绑定 DB 兜底(#45;列序按 #63:转接查询无 type 条件,binding_id 必须在前缀)。
+-- 去重保留最新 id(转接语义=最后一次转接生效;无子表按 auxiliary.id 引用,删旧行无损)
+DELETE a FROM `eb_auxiliary` a JOIN `eb_auxiliary` b ON a.`appid` = b.`appid` AND a.`binding_id` = b.`binding_id` AND a.`type` = b.`type` AND a.`id` < b.`id`;
 ALTER TABLE `eb_auxiliary` ADD UNIQUE KEY `uni_appid_binding_type` (`appid`,`binding_id`,`type`);
 -- 标签筛选反查(#60)
 ALTER TABLE `eb_chat_user_label_assist` ADD KEY `idx_label_user` (`label_id`,`user_id`);

@@ -172,6 +172,13 @@ function check(string $name, array $resp, $want = 200, array $opts = []): mixed
     return $json->data ?? null;
 }
 
+function assert_true(string $name, bool $ok, string $detail = ''): void
+{
+    global $pass, $fail;
+    if ($ok) { $pass++; echo "PASS  $name\n"; }
+    else { $fail++; echo "FAIL  $name" . ($detail !== '' ? " ($detail)" : '') . "\n"; }
+}
+
 // ---- 清理:LIFO,shutdown 兜底,逐条校验结果 ----
 $cleanup = []; $cleanupDone = false;
 function on_cleanup(string $name, callable $fn): void { global $cleanup; $cleanup[] = [$name, $fn]; }
@@ -487,7 +494,9 @@ on_cleanup('硬删应用残留行(API 为软删)', function () use ($pdo, $PREFI
     $s = $pdo->prepare("delete from {$PREFIX}application where id=?"); $s->execute([$testAppId]); return true;
 });
 on_cleanup('删除应用', fn() => req('DELETE', "api/admin/app/$testAppId"));
-check('GET app/:id/edit 表单(#27 修复后应 200)', req('GET', "api/admin/app/$testAppId/edit"));
+$editForm = check('GET app/:id/edit 表单(#27 修复后应 200)', req('GET', "api/admin/app/$testAppId/edit"));
+// #27 回归收紧:编辑表单须预填该应用的真实 icon(修复前取不存在的 value 键必 400,退一步也可能预填空值)
+assert_true('edit 表单预填 icon 值(#27)', str_contains(json_encode($editForm, JSON_UNESCAPED_SLASHES), '/statics/system/logo.png'), mb_substr(json_encode($editForm, JSON_UNESCAPED_SLASHES), 0, 120));
 
 // except(['read']) 资源的 read 路由必须 404(TP8 ResourceRegister 提前注册曾使其复活,本票修复)
 foreach ([

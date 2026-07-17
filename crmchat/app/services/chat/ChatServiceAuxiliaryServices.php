@@ -45,7 +45,9 @@ class ChatServiceAuxiliaryServices extends BaseServices
      */
     public function saveAuxliary(array $data)
     {
-        $auxliaryInfo = $this->dao->get(['type' => 0, 'appid' => $data['appid'], 'binding_id' => $data['binding_id'], 'relation_id' => $data['relation_id']]);
+        //按唯一键 (appid,binding_id,type) 定位:二次转接(换目标客服)更新 relation_id,
+        //而非插新行撞 UNIQUE(#81);原查找含 relation_id 导致换客服必走 INSERT 且读侧恒取最早行
+        $auxliaryInfo = $this->dao->get(['type' => 0, 'appid' => $data['appid'], 'binding_id' => $data['binding_id']]);
         if ($auxliaryInfo) {
             $auxliaryInfo->relation_id = $data['relation_id'];
             $auxliaryInfo->update_time = time();

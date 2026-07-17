@@ -166,16 +166,24 @@ class ApplicationServices extends BaseServices
                 $avatar = Arr::getArrayRandKey(is_array($touristAvatar) ? $touristAvatar : []);
                 $avatar = link_url($avatar);
             }
-            $userInfo = $userServices->save([
-                'uid' => $uid,
-                'nickname' => $nickname,
-                'avatar' => $avatar,
-                'phone' => $phone,
-                'appid' => $appid,
-                'openid' => $openid,
-                'type' => $type,
-                'is_tourist' => $isTourist,
-            ]);
+            try {
+                $userInfo = $userServices->save([
+                    'uid' => $uid,
+                    'nickname' => $nickname,
+                    'avatar' => $avatar,
+                    'phone' => $phone,
+                    'appid' => $appid,
+                    'openid' => $openid,
+                    'type' => $type,
+                    'is_tourist' => $isTourist,
+                ]);
+            } catch (\Throwable $e) {
+                //并发同 uid 撞 UNIQUE(uid,appid) 时回读既有行(#45 DB 兜底;④-③ 竞态票做全面 upsert)
+                $userInfo = $userServices->get(['uid' => $uid, 'appid' => $appid]);
+                if (!$userInfo) {
+                    throw $e;
+                }
+            }
             if (!$userInfo) {
                 throw new AuthException('创建用户失败');
             }
