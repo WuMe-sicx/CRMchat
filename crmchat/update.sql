@@ -38,3 +38,23 @@ UPDATE `eb_chat_user` SET `online` = 1 WHERE `id` = (SELECT `user_id` FROM `eb_c
 
 -- 2021/10/21新增
 ALTER TABLE `eb_chat_service_record` ADD `delete_time` INT(10) NULL DEFAULT NULL COMMENT '删除字段' AFTER `update_time`;
+
+-- 2026/07/17新增(④期 #81 索引放行,DDL-only;出处 #45/#59/#60/#62/#63/#64)
+-- 消息拉取 OR 的 user_id 分支(#59):与现有 to_uid 组成 index_merge union,(user_id,id) 兼容 id 游标翻页
+ALTER TABLE `eb_chat_service_dialogue_record` ADD KEY `idx_user_id` (`user_id`,`id`);
+-- 未读 COUNT per-pair 与全客服(#62):第三列 user_id 使 per-pair 未读成覆盖索引(#62 给出的备选列序)
+ALTER TABLE `eb_chat_service_dialogue_record` ADD KEY `idx_to_user_type` (`to_user_id`,`type`,`user_id`);
+-- 工作台会话/客户列表(#60):等值 user_id + update_time 有序,消除全表扫与 filesort
+ALTER TABLE `eb_chat_service_record` ADD KEY `idx_user_update` (`user_id`,`update_time`);
+-- 开会话 uid 查询 + 并发插重复用户 DB 兜底(#45/#63):先去重(保留最早 id)再加唯一约束
+DELETE a FROM `eb_chat_user` a JOIN `eb_chat_user` b ON a.`uid` = b.`uid` AND a.`appid` = b.`appid` AND a.`id` > b.`id`;
+ALTER TABLE `eb_chat_user` ADD UNIQUE KEY `uni_uid_appid` (`uid`,`appid`);
+-- 仪表盘 4×COUNT + 2×GROUP BY(#64)
+ALTER TABLE `eb_chat_user` ADD KEY `idx_tourist_ctime` (`is_tourist`,`create_time`);
+-- 转接查询命中 + 并发插重复绑定 DB 兜底(#45;列序按 #63:转接查询无 type 条件,binding_id 必须在前缀)
+DELETE a FROM `eb_auxiliary` a JOIN `eb_auxiliary` b ON a.`appid` = b.`appid` AND a.`binding_id` = b.`binding_id` AND a.`type` = b.`type` AND a.`id` > b.`id`;
+ALTER TABLE `eb_auxiliary` ADD UNIQUE KEY `uni_appid_binding_type` (`appid`,`binding_id`,`type`);
+-- 标签筛选反查(#60)
+ALTER TABLE `eb_chat_user_label_assist` ADD KEY `idx_label_user` (`label_id`,`user_id`);
+-- eb_system_log(#66)评估结论:不加。该表已有 KEY(admin_id)/KEY(add_time),组合索引仅省按管理员筛选页的
+-- filesort,不值得给"每个 admin 请求必写一行"的表增加第四个二级索引。

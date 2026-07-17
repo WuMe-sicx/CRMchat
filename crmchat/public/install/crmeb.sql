@@ -743,7 +743,8 @@ CREATE TABLE IF NOT EXISTS `eb_auxiliary` (
   `status` int(1) unsigned NOT NULL DEFAULT '0' COMMENT '数据状态 0：未执行，1：成功， 2：失败， 3:删除',
   `update_time` int(10) NOT NULL DEFAULT '0' COMMENT '更新时间',
   `add_time` int(10) NOT NULL DEFAULT '0' COMMENT '添加时间',
-  PRIMARY KEY (`id`)
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uni_appid_binding_type` (`appid`,`binding_id`,`type`)
 ) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8 COMMENT='辅助表';
 
 --
@@ -793,7 +794,9 @@ ALTER TABLE `eb_chat_service`
 --
 ALTER TABLE `eb_chat_service_dialogue_record`
   ADD PRIMARY KEY (`id`),
-  ADD KEY `to_uid` (`to_user_id`,`user_id`);
+  ADD KEY `to_uid` (`to_user_id`,`user_id`),
+  ADD KEY `idx_user_id` (`user_id`,`id`),
+  ADD KEY `idx_to_user_type` (`to_user_id`,`type`,`user_id`);
 
 --
 -- Indexes for table `eb_chat_service_feedback`
@@ -806,7 +809,8 @@ ALTER TABLE `eb_chat_service_feedback`
 --
 ALTER TABLE `eb_chat_service_record`
   ADD PRIMARY KEY (`id`),
-  ADD KEY `to_uid` (`to_user_id`);
+  ADD KEY `to_uid` (`to_user_id`),
+  ADD KEY `idx_user_update` (`user_id`,`update_time`);
 
 --
 -- Indexes for table `eb_chat_service_speechcraft`
@@ -821,7 +825,9 @@ ALTER TABLE `eb_chat_service_speechcraft`
 --
 ALTER TABLE `eb_chat_user`
   ADD PRIMARY KEY (`id`),
-  ADD UNIQUE KEY `uid` (`id`,`appid`);
+  ADD UNIQUE KEY `uid` (`id`,`appid`),
+  ADD UNIQUE KEY `uni_uid_appid` (`uid`,`appid`),
+  ADD KEY `idx_tourist_ctime` (`is_tourist`,`create_time`);
 
 --
 -- Indexes for table `eb_chat_user_group`
@@ -841,7 +847,8 @@ ALTER TABLE `eb_chat_user_label`
 --
 ALTER TABLE `eb_chat_user_label_assist`
   ADD PRIMARY KEY (`id`),
-  ADD KEY `uid_id` (`user_id`);
+  ADD KEY `uid_id` (`user_id`),
+  ADD KEY `idx_label_user` (`label_id`,`user_id`);
 
 --
 -- Indexes for table `eb_system_admin`
