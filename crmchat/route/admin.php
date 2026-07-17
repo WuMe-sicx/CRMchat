@@ -43,14 +43,16 @@ Route::group('api', function () {
             Route::get('menusList', 'Index/getMenusList')->option(['real_name' => '获取菜单']);
             Route::put('app/reset/:id', 'Application/reset')->option(['real_name' => '重置token']);
 
-            Route::resource('app', 'Application')->option(['real_name' => [
+            // TP8 兼容:ResourceRegister 在链式首个转发调用返回后即析构注册路由,
+            // except/only 必须放在链首才生效(置后会导致被排除的动作路由复活),下同
+            Route::resource('app', 'Application')->except(['read'])->option(['real_name' => [
                 'index' => '获取应用列表接口',
                 'create' => '获取应用创建接口',
                 'save' => '保存应用接口',
                 'edit' => '获取修改应用接口',
                 'update' => '修改应用接口',
                 'delete' => '删除应用接口'
-            ]])->except(['read']);
+            ]]);
 
             //客户统计
             Route::get('chart/sum', 'Index/sum')->option(['real_name' => '客户统计']);
@@ -140,32 +142,32 @@ Route::group('api', function () {
             Route::get('/label/all', 'User/getLabelAll')->option(['real_name' => '获取全部标签']);
             Route::get('/group/all', 'User/getGroupAll')->option(['real_name' => '获取全部分组']);
 
-            Route::resource('label/cate', 'LabelCate')->option(['real_name' => [
+            Route::resource('label/cate', 'LabelCate')->except(['read'])->option(['real_name' => [
                 'index' => '获取标签分类列表接口',
                 'create' => '获取标签分类创建接口',
                 'save' => '保存标签分类接口',
                 'edit' => '获取修改标签分类接口',
                 'update' => '修改标签分类接口',
                 'delete' => '删除标签分类接口'
-            ]])->except(['read']);
+            ]]);
 
-            Route::resource('label', 'Label')->option(['real_name' => [
+            Route::resource('label', 'Label')->except(['read'])->option(['real_name' => [
                 'index' => '获取标签列表接口',
                 'create' => '获取标签创建接口',
                 'save' => '保存标签接口',
                 'edit' => '获取修改标签接口',
                 'update' => '修改标签接口',
                 'delete' => '删除标签接口'
-            ]])->except(['read']);
+            ]]);
 
-            Route::resource('group', 'Group')->option(['real_name' => [
+            Route::resource('group', 'Group')->except(['read'])->option(['real_name' => [
                 'index' => '获取分组列表接口',
                 'create' => '获取分组创建接口',
                 'save' => '保存分组接口',
                 'edit' => '获取修分组签接口',
                 'update' => '修改分组接口',
                 'delete' => '删除分组接口'
-            ]])->except(['read']);
+            ]]);
 
 
         })->middleware([
@@ -306,7 +308,7 @@ Route::group('api', function () {
                 'delete' => '删除配置分类接口'
             ]]);;
             //系统配置资源路由
-            Route::resource('config', 'system.Config')->option([
+            Route::resource('config', 'system.Config')->except(['read'])->option([
                 'real_name' => [
                     'index' => '获取系统配置列表接口',
                     'create' => '获取系统配置创建接口',
@@ -315,7 +317,7 @@ Route::group('api', function () {
                     'update' => '修改系统配置接口',
                     'delete' => '删除系统配置接口'
                 ]
-            ])->except(['read']);
+            ]);
             //权限菜单资源路由
             Route::resource('menus', 'system.Menus')->option([
                 'real_name' => [
@@ -329,7 +331,7 @@ Route::group('api', function () {
                 ]
             ]);
             //管理员资源路由
-            Route::resource('admin', 'system.Admin')->option([
+            Route::resource('admin', 'system.Admin')->except(['read'])->option([
                 'real_name' => [
                     'index' => '获取管理员列表接口',
                     'create' => '获取管理员创建接口',
@@ -338,7 +340,7 @@ Route::group('api', function () {
                     'update' => '修改管理员接口',
                     'delete' => '删除管理员接口'
                 ]
-            ])->except(['read']);
+            ]);
         })->middleware([
             AdminAuthTokenMiddleware::class,
             AdminCkeckRoleMiddleware::class,
