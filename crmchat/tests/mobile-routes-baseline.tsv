@@ -2,6 +2,5 @@ GET	api/mobile/service/adv	Service/getKfAdv
 GET	api/mobile/service/cache/<key>	Service/getCache
 GET	api/mobile/service/feedback	Feedback/getFeedbackInfo
 GET	api/mobile/user/record	Service/getRecordList
-POST	api/mobile/service/cache	Service/setCache
 POST	api/mobile/service/feedback	Feedback/saveFeedback
 POST	api/mobile/service/upload	Service/upload

@@ -57,8 +57,10 @@ ALTER TABLE `eb_chat_user` ADD UNIQUE KEY `uni_uid_appid` (`uid`,`appid`);
 -- 仪表盘 4×COUNT + 2×GROUP BY(#64)
 ALTER TABLE `eb_chat_user` ADD KEY `idx_tourist_ctime` (`is_tourist`,`create_time`);
 -- 转接查询命中 + 并发插重复绑定 DB 兜底(#45;列序按 #63:转接查询无 type 条件,binding_id 必须在前缀)。
--- 去重保留最新 id(转接语义=最后一次转接生效;无子表按 auxiliary.id 引用,删旧行无损)
-DELETE a FROM `eb_auxiliary` a JOIN `eb_auxiliary` b ON a.`appid` = b.`appid` AND a.`binding_id` = b.`binding_id` AND a.`type` = b.`type` AND a.`id` < b.`id`;
+-- 自动去重仅限 type=0(转接,本仓库唯一写入面,保留最新 id=最后一次转接生效;无子表按 auxiliary.id 引用)。
+-- type=1/2(CRMEB 商城语义:商品-分类/优惠券-商品,天然一对多)本产品无写入代码;若历史库存在
+-- 此类重复组,下方 ADD UNIQUE 将直接失败(fail-closed,非破坏)——须人工评估数据来源后处理,不得自动删。
+DELETE a FROM `eb_auxiliary` a JOIN `eb_auxiliary` b ON a.`appid` = b.`appid` AND a.`binding_id` = b.`binding_id` AND a.`type` = b.`type` AND a.`id` < b.`id` WHERE a.`type` = 0;
 ALTER TABLE `eb_auxiliary` ADD UNIQUE KEY `uni_appid_binding_type` (`appid`,`binding_id`,`type`);
 -- 标签筛选反查(#60)
 ALTER TABLE `eb_chat_user_label_assist` ADD KEY `idx_label_user` (`label_id`,`user_id`);

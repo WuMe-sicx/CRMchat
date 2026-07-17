@@ -75,7 +75,8 @@ $REDIS_CLI = getenv('REDIS_CLI') ?: 'redis-cli'; // 信任模型同 smoke-boot.s
 $pass = 0; $fail = 0; $fatal = []; $knownDead = []; $covered = []; $cleanupFail = 0;
 const PHP_ERROR_PATTERN = '/must be of type|Call to undefined|Too few arguments|Undefined array key|Undefined property|Undefined variable|Attempt to read property|Unsupported operand|Cannot use|Cannot access|not found|not exists|does not exist|A non-numeric value|Cannot redeclare|type error|TypeError/i';
 // 已知存量致命(git 初始导入 5aec898 即如此;行为冻结只记录不修,追踪 issue 另开)。
-// setCache 解构错位已随 #80(finding #30)修复,KNOWN_DEAD 现为空,机制保留备后用。
+// setCache(#30)终局为删除端点:零调用方且任意 mobile token 可覆写 kf_adv 等全局键(#80 复审)。
+// KNOWN_DEAD 现为空,机制保留备后用。
 $KNOWN_DEAD = [];
 
 function req(string $method, string $path, ?array $body = null, array $opts = []): array
@@ -445,10 +446,13 @@ assert_true('cache 默认值为空数组', is_object($cv) && (array)($cv->value 
 $rawCache = $pdo->prepare("select result from {$PREFIX}cache where `key`=?");
 $rawCache->execute([$cacheKey]);
 assert_true('cache 默认值落库为 JSON 串', $rawCache->fetchColumn() === '[]');
-// setCache 解构错位已随 #80(finding #30)修复:写入应 200,回读应取到写入值
-check('POST service/cache 写入(#30 修复后应 200)', req('POST', 'api/mobile/service/cache', ['key' => $cacheKey, 'value' => ['a' => 'b']]));
-$cv2 = check('GET service/cache/:key 回读写入值', req('GET', "api/mobile/service/cache/$cacheKey"));
-assert_true('cache 回读值与写入一致', is_object($cv2) && (array)($cv2->value ?? null) == ['a' => 'b']);
+// #30 终局(#80 复审):setCache 全仓库零调用方,却允许任意 mobile token 覆写 kf_adv/user_agreement
+// 等管理员全局键——端点删除。授权负例:即便携带合法 token 写敏感键也必须 404(路由 miss)
+[, , $scHttp] = req('POST', 'api/mobile/service/cache', ['key' => 'kf_adv', 'value' => 'pwned']);
+assert_true('POST service/cache 端点已删除(越权写全局缓存面收口)', $scHttp === 404, "http=$scHttp");
+$advRaw = $pdo->prepare("select result from {$PREFIX}cache where `key`='kf_adv'");
+$advRaw->execute();
+assert_true('kf_adv 未被越权写入', $advRaw->fetchColumn() !== json_encode('pwned'));
 
 // —— 聊天记录(getRecord:钉死 kefu_id=K,规避库内其它在线客服的随机派单)——
 $rec = check('GET user/record 已知uid', req('GET', "api/mobile/user/record?uid=$mUid&kefu_id=$kSid&limit=10&idTo=0"));

@@ -190,7 +190,15 @@ class ApplicationServices extends BaseServices
                         mt_srand();
                         $uid = date('Y') . mt_rand(10, 99) . mt_rand(1000, 9999);
                     } else {
-                        //并发同 uid:回读既有行(④-③ 全面 upsert 前的最小闭环)
+                        //并发同 uid:先按唯一键落本次资料再回读,与上方"已存在用户"路径同语义
+                        //(后写者胜),避免撞键方的 nickname/avatar 等静默丢失(④-③ 全面 upsert 前的最小闭环)
+                        $userServices->update(['uid' => $uid, 'appid' => $appid], [
+                            'nickname' => $nickname,
+                            'avatar' => $avatar,
+                            'phone' => $phone,
+                            'openid' => $openid,
+                            'type' => $type,
+                        ]);
                         $userInfo = $userServices->get(['uid' => $uid, 'appid' => $appid]);
                         if (!$userInfo) {
                             throw $e;
