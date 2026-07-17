@@ -75,6 +75,35 @@ try {
     ok('超限响应被中止', str_contains($e->getMessage(), '大小上限'), $e->getMessage());
 }
 
+// 7. 非 200 状态即便 body 为有效 PNG 也拒绝(CDN 错误占位图不得永久落盘)。
+// 自拉一个恒返 404+PNG 的 php -S 辅助实例(端口先探占用,清理兜底)
+$router = sys_get_temp_dir() . '/dlcheck_router_' . getmypid() . '.php';
+file_put_contents($router, '<?php http_response_code(404); header("Content-Type: image/png"); $im = imagecreatetruecolor(2, 2); imagepng($im); imagedestroy($im);');
+$port = 0;
+for ($i = 0; $i < 5 && !$port; $i++) {
+    $cand = 19000 + random_int(100, 999);
+    if ($fp = @fsockopen('127.0.0.1', $cand, $errno, $errstr, 0.2)) { fclose($fp); continue; }
+    $port = $cand;
+}
+$proc = $port ? proc_open(['php', '-S', "127.0.0.1:$port", $router], [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes) : null;
+$up = false;
+for ($i = 0; $i < 50 && $proc && !$up; $i++) {
+    if ($fp = @fsockopen('127.0.0.1', $port, $errno, $errstr, 0.2)) { fclose($fp); $up = true; }
+    else usleep(100000);
+}
+if ($up) {
+    try {
+        $svc()->downloadImage("http://127.0.0.1:$port/err.png");
+        ok('非 200 状态被拒绝(404+有效 PNG body)', false, '未抛异常');
+    } catch (\Throwable $e) {
+        ok('非 200 状态被拒绝(404+有效 PNG body)', str_contains($e->getMessage(), 'HTTP'), $e->getMessage());
+    }
+} else {
+    ok('非 200 状态被拒绝(404+有效 PNG body)', false, 'php -S 辅助实例未能启动');
+}
+if (is_resource($proc)) { @proc_terminate($proc); @proc_close($proc); }
+@unlink($router);
+
 FileService::delDir($dir);
 ok('检查目录已清理', !is_dir($dir));
 

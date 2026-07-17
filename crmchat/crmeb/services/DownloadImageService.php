@@ -102,12 +102,17 @@ class DownloadImageService
             },
         ]);
         $curlOk = curl_exec($ch);
+        $httpCode = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         curl_close($ch);
         if ($overflow) {
             throw new \RuntimeException('远程图片超出大小上限:' . $this->redactUrl($url));
         }
         if ($curlOk === false || $content === '') {
             throw new \RuntimeException('远程图片下载失败:' . $this->redactUrl($url));
+        }
+        //沿用 HttpService 的仅 200 语义:4xx/5xx 即便 body 是有效图片(CDN 错误占位图)也不落盘
+        if ($httpCode !== 200) {
+            throw new \RuntimeException('远程图片响应异常(HTTP ' . $httpCode . '):' . $this->redactUrl($url));
         }
         //必须是可解码图片:落盘目录 web 可达,拒绝任意内容(如脚本)借图片名落入 public
         $imgInfo = @getimagesizefromstring($content);
