@@ -310,9 +310,11 @@ abstract class BaseUpload extends BaseStorage
             $header['size'] = (int)(is_array($length) ? end($length) : $length);
             $header['type'] = (is_array($type) ? end($type) : $type) ?: 'image/jpeg';
         } catch (\Throwable $e) {
-            //取不到远程头按默认值返回(与原行为一致),但不静默;只记 host+path,防预签名 query 凭证进日志
+            //取不到远程头按默认值返回(与原行为一致),但不静默;host+path 与异常消息均脱敏 query,
+            //防预签名凭证进日志(get_headers 警告转异常时消息会携带完整 URL)
             $u = parse_url($url);
-            Log::warning('getFileHeaders 获取远程文件头失败:' . ($u['host'] ?? '') . ($u['path'] ?? '') . ' - ' . $e->getMessage());
+            $msg = preg_replace('/\?\S*/', '?[redacted]', $e->getMessage());
+            Log::warning('getFileHeaders 获取远程文件头失败:' . ($u['host'] ?? '') . ($u['path'] ?? '') . ' - ' . $msg);
         }
         return $header;
     }

@@ -47,20 +47,31 @@ class ChatServiceAuxiliaryServices extends BaseServices
     {
         //按唯一键 (appid,binding_id,type) 定位:二次转接(换目标客服)更新 relation_id,
         //而非插新行撞 UNIQUE(#81);原查找含 relation_id 导致换客服必走 INSERT 且读侧恒取最早行
-        $auxliaryInfo = $this->dao->get(['type' => 0, 'appid' => $data['appid'], 'binding_id' => $data['binding_id']]);
-        if ($auxliaryInfo) {
-            $auxliaryInfo->relation_id = $data['relation_id'];
-            $auxliaryInfo->update_time = time();
-            return $auxliaryInfo->save();
-        } else {
-            return $this->dao->save([
-                'type' => 0,
-                'appid' => $data['appid'],
-                'binding_id' => $data['binding_id'],
-                'relation_id' => $data['relation_id'],
-                'update_time' => time(),
-                'add_time' => time(),
-            ]);
+        $where = ['type' => 0, 'appid' => $data['appid'], 'binding_id' => $data['binding_id']];
+        $auxliaryInfo = $this->dao->get($where);
+        if (!$auxliaryInfo) {
+            try {
+                return $this->dao->save([
+                    'type' => 0,
+                    'appid' => $data['appid'],
+                    'binding_id' => $data['binding_id'],
+                    'relation_id' => $data['relation_id'],
+                    'update_time' => time(),
+                    'add_time' => time(),
+                ]);
+            } catch (\Throwable $e) {
+                //并发首次转接撞唯一键:回读既有行改走更新,后写者胜
+                if (!str_contains($e->getMessage(), 'Duplicate entry') && !str_contains($e->getMessage(), '23000')) {
+                    throw $e;
+                }
+                $auxliaryInfo = $this->dao->get($where);
+                if (!$auxliaryInfo) {
+                    throw $e;
+                }
+            }
         }
+        $auxliaryInfo->relation_id = $data['relation_id'];
+        $auxliaryInfo->update_time = time();
+        return $auxliaryInfo->save();
     }
 }

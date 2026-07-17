@@ -498,6 +498,11 @@ $phpsProc = proc_open(
     [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
     $phpsPipes, $ROOT
 );
+// 立即登记清理:断言路径外任何异常都不会遗留实例(末尾正常终止后 is_resource=false 自然跳过)
+on_cleanup('终止临时 php -S 实例', function () use (&$phpsProc) {
+    if (is_resource($phpsProc)) { @proc_terminate($phpsProc); @proc_close($phpsProc); }
+    return true;
+});
 $phpsUp = false;
 for ($i = 0; $i < 50 && !$phpsUp; $i++) {
     if ($fp = @fsockopen('127.0.0.1', $phpsPort, $errno, $errstr, 0.2)) { fclose($fp); $phpsUp = true; }

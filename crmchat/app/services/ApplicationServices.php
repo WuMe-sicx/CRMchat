@@ -158,30 +158,44 @@ class ApplicationServices extends BaseServices
                 $rand2 = mt_rand(1000, 9999);
                 $uid = date('Y') . $rand1 . $rand2;
             }
-            if (!$nickname) {
-                $nickname = '游客' . $uid;
-            }
+            $autoNickname = !$nickname;
             if (!$avatar) {
                 $touristAvatar = sys_config('tourist_avatar');
                 $avatar = Arr::getArrayRandKey(is_array($touristAvatar) ? $touristAvatar : []);
                 $avatar = link_url($avatar);
             }
-            try {
-                $userInfo = $userServices->save([
-                    'uid' => $uid,
-                    'nickname' => $nickname,
-                    'avatar' => $avatar,
-                    'phone' => $phone,
-                    'appid' => $appid,
-                    'openid' => $openid,
-                    'type' => $type,
-                    'is_tourist' => $isTourist,
-                ]);
-            } catch (\Throwable $e) {
-                //并发同 uid 撞 UNIQUE(uid,appid) 时回读既有行(#45 DB 兜底;④-③ 竞态票做全面 upsert)
-                $userInfo = $userServices->get(['uid' => $uid, 'appid' => $appid]);
-                if (!$userInfo) {
-                    throw $e;
+            $userInfo = null;
+            for ($attempt = 0; $attempt < 3 && !$userInfo; $attempt++) {
+                if ($autoNickname) {
+                    $nickname = '游客' . $uid;
+                }
+                try {
+                    $userInfo = $userServices->save([
+                        'uid' => $uid,
+                        'nickname' => $nickname,
+                        'avatar' => $avatar,
+                        'phone' => $phone,
+                        'appid' => $appid,
+                        'openid' => $openid,
+                        'type' => $type,
+                        'is_tourist' => $isTourist,
+                    ]);
+                } catch (\Throwable $e) {
+                    //仅重复键(撞 UNIQUE(uid,appid))走兜底,其余异常原样抛出
+                    if (!str_contains($e->getMessage(), 'Duplicate entry') && !str_contains($e->getMessage(), '23000')) {
+                        throw $e;
+                    }
+                    if ($isTourist) {
+                        //游客随机 uid 碰撞:换号重试,绝不回读他人身份(#45 串号;④-③ 换服务端唯一 id)
+                        mt_srand();
+                        $uid = date('Y') . mt_rand(10, 99) . mt_rand(1000, 9999);
+                    } else {
+                        //并发同 uid:回读既有行(④-③ 全面 upsert 前的最小闭环)
+                        $userInfo = $userServices->get(['uid' => $uid, 'appid' => $appid]);
+                        if (!$userInfo) {
+                            throw $e;
+                        }
+                    }
                 }
             }
             if (!$userInfo) {
