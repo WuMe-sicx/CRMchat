@@ -50,8 +50,8 @@ class DownloadImageService
         if (!is_dir($dir) && !mkdir($dir, 0777, true)) {
             throw new \RuntimeException('创建下载目录失败:' . $dir);
         }
-        $content = @file_get_contents($url);
-        if ($content === false) {
+        $content = HttpService::getRequest($url, [], false, 30);
+        if ($content === false || $content === '') {
             throw new \RuntimeException('远程图片下载失败:' . $url);
         }
         $file = $dir . '/' . $name;

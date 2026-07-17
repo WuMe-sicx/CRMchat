@@ -12,6 +12,7 @@
 namespace crmeb\basic;
 
 use think\facade\Config;
+use think\facade\Log;
 
 /**
  * Class BaseUpload
@@ -307,6 +308,8 @@ abstract class BaseUpload extends BaseStorage
             $header['size'] = (int)(is_array($length) ? end($length) : $length);
             $header['type'] = (is_array($type) ? end($type) : $type) ?: 'image/jpeg';
         } catch (\Throwable $e) {
+            //取不到远程头按默认值返回(与原行为一致),但不静默
+            Log::warning('getFileHeaders 获取远程文件头失败:' . $url . ' - ' . $e->getMessage());
         }
         return $header;
     }
