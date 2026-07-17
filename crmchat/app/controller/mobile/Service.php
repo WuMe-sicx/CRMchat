@@ -96,26 +96,6 @@ class Service extends AuthController
     }
 
     /**
-     * @param $key
-     * @return mixed
-     */
-    public function setCache()
-    {
-        [$key, $value] = $this->request->postMore([
-            ['key', ''],
-            ['value', []],
-        ]);
-        if (!$key) {
-            return $this->fail('key必须存在');
-        }
-        /** @var CacheServices $cache */
-        $cache = app()->make(CacheServices::class);
-        $cache->setDbCache($key, $value, 600);
-        return $this->success('ok');
-    }
-
-
-    /**
      * 图片上传
      * @param Request $request
      * @return mixed

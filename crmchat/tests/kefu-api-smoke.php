@@ -229,10 +229,11 @@ if (!$appid) { fwrite(STDERR, "库中无 application 行,中止\n"); exit(2); }
 // 种子写入中途异常时 shutdown 兜底即可全量收尾,不留残行
 $ACC_A = 'smokekfa' . bin2hex(random_bytes(6));
 $ACC_B = 'smokekfb' . bin2hex(random_bytes(6));
+$ACC_D = 'smokekfd' . bin2hex(random_bytes(6));
 $PWD = bin2hex(random_bytes(12));
-on_cleanup('删除种子客服/用户/标签/分组(按唯一名)', function () use ($pdo, $PREFIX, $ACC_A, $ACC_B, $T) {
-    $st = $pdo->prepare("delete from {$PREFIX}chat_service where account in (?,?)");
-    $st->execute([$ACC_A, $ACC_B]);
+on_cleanup('删除种子客服/用户/标签/分组(按唯一名)', function () use ($pdo, $PREFIX, $ACC_A, $ACC_B, $ACC_D, $T) {
+    $st = $pdo->prepare("delete from {$PREFIX}chat_service where account in (?,?,?)");
+    $st->execute([$ACC_A, $ACC_B, $ACC_D]);
     $st = $pdo->prepare("delete from {$PREFIX}chat_user where remarks=?");
     $st->execute([SEED_MARK]);
     $st = $pdo->prepare("delete from {$PREFIX}chat_user_label where label=?");
@@ -255,9 +256,11 @@ $mkPhone = fn(string $salt, string $head) => $head . str_pad(substr((string)abs(
 $phoneA = $mkPhone('a', '198');
 $phoneB = $mkPhone('b', '198');
 $phoneC = $mkPhone('c', '138');
+$phoneD = $mkPhone('d', '198');
 $auId = $seedUser("{$T}客服A", 1, $phoneA);
 $buId = $seedUser("{$T}客服B", 1, $phoneB);
 $cId = $seedUser("{$T}客户", 0, $phoneC);
+$duId = $seedUser("{$T}客服D", 1, $phoneD);
 
 $seedKefu = function (string $account, int $userId, string $nickname, string $phone) use ($pdo, $PREFIX, $appid, $PWD): int {
     $pdo->prepare("insert into {$PREFIX}chat_service (appid,mer_id,user_id,online,account,password,avatar,nickname,phone,add_time,status,notify,customer,uniqid,is_app,is_backstage,auto_reply,welcome_words,update_time,ip,client_id) values (?,0,?,0,?,?,'/statics/system/head_pic.png',?,?,?,1,0,1,'',0,0,0,'',0,'','')")
@@ -266,6 +269,7 @@ $seedKefu = function (string $account, int $userId, string $nickname, string $ph
 };
 $aSid = $seedKefu($ACC_A, $auId, "{$T}客服A", $phoneA);
 $bSid = $seedKefu($ACC_B, $buId, "{$T}客服B", $phoneB);
+$dSid = $seedKefu($ACC_D, $duId, "{$T}客服D", $phoneD);
 
 // 标签、分组 SQL 种行(kefu 组无对应创建接口)
 $pdo->prepare("insert into {$PREFIX}chat_user_label (label,user_id,cate_id) values (?,0,0)")->execute(["{$T}标签"]);
@@ -342,7 +346,7 @@ on_cleanup('还原 updateKefu 联动改写的 chat_service_record 行', function
 });
 
 // 通用兜底:按种子 id 与唯一前缀清扫本次运行可能落下的所有行(覆盖"写入成功但取 id 抛异常"的登记空窗)
-on_cleanup("通用前缀清扫({$T}%)", function () use ($pdo, $PREFIX, $T, $ROOT, $auId, $buId, $cId, $labelId) {
+on_cleanup("通用前缀清扫({$T}%)", function () use ($pdo, $PREFIX, $T, $ROOT, $auId, $buId, $cId, $duId, $labelId) {
     $like = $T . '%';
     // 附件先删物理文件再删行(realpath 限定 public/uploads 内),避免磁盘孤儿
     $sel = $pdo->prepare("select att_dir from {$PREFIX}system_attachment where real_name like ?");
@@ -368,7 +372,7 @@ on_cleanup("通用前缀清扫({$T}%)", function () use ($pdo, $PREFIX, $T, $ROO
         $pdo->prepare("delete from {$PREFIX}{$table} where $where")->execute([$bind]);
     }
     // 转接产生的会话行按种子 user_id 清扫(user_id/to_user_id 任一命中即为本次种子产物)
-    $in = implode(',', array_map('intval', [$auId, $buId, $cId]));
+    $in = implode(',', array_map('intval', [$auId, $buId, $cId, $duId]));
     $pdo->exec("delete from {$PREFIX}chat_service_record where user_id in ($in) or to_user_id in ($in)");
     return true;
 });
@@ -474,6 +478,12 @@ check('PUT service/backstage/:v 后台运行', req('PUT', 'api/kefu/service/back
 // getChatList 走 postMore→param(),真实前端以 query 传参(GET 的 JSON body 不进 param 合并)
 check('GET service/list 聊天记录', req('GET', "api/kefu/service/list?user_id=$cId&upperId=0&is_tourist=0"));
 check('POST service/transfer 转接', req('POST', 'api/kefu/service/transfer', ['kefuToUserId' => $buId, 'user_id' => $cId]));
+// #81 唯一键回归:二次转接换目标客服,saveAuxliary 应幂等更新既有行而非插新行撞 UNIQUE(appid,binding_id,type)
+check('POST service/transfer 二次转接换客服(#81)', req('POST', 'api/kefu/service/transfer', ['kefuToUserId' => $duId, 'user_id' => $cId]));
+$auxStmt = $pdo->prepare("select count(*), max(relation_id) from {$PREFIX}auxiliary where type=0 and appid=? and binding_id=?");
+$auxStmt->execute([$appid, $cId]);
+[$auxCnt, $auxRel] = $auxStmt->fetch(PDO::FETCH_NUM);
+assert_true('auxiliary 单行且 relation_id 更新为客服D', (int)$auxCnt === 1 && (int)$auxRel === $duId, "cnt=$auxCnt rel=$auxRel");
 
 // —— 扫码登录闭环(key → 确认 → scan 取 token)——
 $keyData2 = check('GET api/kefu/key (扫码闭环)', req('GET', 'api/kefu/key'));

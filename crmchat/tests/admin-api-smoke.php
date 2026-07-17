@@ -85,8 +85,6 @@ $KNOWN_DEAD = [
     'POST api/admin/setting/config/upload' => ['desc' => 'system.Config::file_upload 方法从未存在', 'expect' => '/method not exists/'],
     'GET api/admin/file/file/move' => ['desc' => 'Attachment::move 方法从未存在', 'expect' => '/method not exists/'],
     'GET api/admin/file/category/:id' => ['desc' => 'AttachmentCategory::read 方法从未存在', 'expect' => '/method not exists/'],
-    'GET api/admin/app/create' => ['desc' => 'getFormRule 取不存在的 value/desc 键(存量 undefined key)', 'expect' => '/Undefined (array key|index).*value/i'],
-    'GET api/admin/app/:id/edit' => ['desc' => '同 getFormRule 存量 undefined key', 'expect' => '/Undefined (array key|index).*value/i'],
     'GET api/admin/setting/group/create' => ['desc' => 'system.Group::create 空方法体', 'expect' => '@empty'],
     'GET api/admin/setting/group/:id/edit' => ['desc' => 'system.Group::edit 空方法体', 'expect' => '@empty'],
     'GET api/admin/setting/config_class/:id' => ['desc' => 'system.ConfigTab::read 空方法体', 'expect' => '@empty'],
@@ -172,6 +170,13 @@ function check(string $name, array $resp, $want = 200, array $opts = []): mixed
         echo "FAIL  $name (status={$json->status}, want=" . implode('|', $wants) . ", msg=$msg)\n";
     }
     return $json->data ?? null;
+}
+
+function assert_true(string $name, bool $ok, string $detail = ''): void
+{
+    global $pass, $fail;
+    if ($ok) { $pass++; echo "PASS  $name\n"; }
+    else { $fail++; echo "FAIL  $name" . ($detail !== '' ? " ($detail)" : '') . "\n"; }
 }
 
 // ---- 清理:LIFO,shutdown 兜底,逐条校验结果 ----
@@ -356,7 +361,7 @@ foreach ($gets as $g) check("GET $g", req('GET', $g));
 // 存量死路由/存量致命(带 token 后如实调用一次,按冻结特征断言)
 check('GET file/file/move (已知死路由)', req('GET', 'api/admin/file/file/move'), 200, ['dead' => 'GET api/admin/file/file/move']);
 check('GET setting/group/create (存量空方法)', req('GET', 'api/admin/setting/group/create'), 200, ['dead' => 'GET api/admin/setting/group/create']);
-check('GET app/create (存量undefined key)', req('GET', 'api/admin/app/create'), 200, ['dead' => 'GET api/admin/app/create']);
+check('GET app/create 表单(#27 修复后应 200)', req('GET', 'api/admin/app/create'));
 
 // ============================= CRUD 闭环 =============================
 $appid = $pdo->query("select appid from {$PREFIX}application limit 1")->fetchColumn();
@@ -489,7 +494,9 @@ on_cleanup('硬删应用残留行(API 为软删)', function () use ($pdo, $PREFI
     $s = $pdo->prepare("delete from {$PREFIX}application where id=?"); $s->execute([$testAppId]); return true;
 });
 on_cleanup('删除应用', fn() => req('DELETE', "api/admin/app/$testAppId"));
-check('GET app/:id/edit (存量undefined key)', req('GET', "api/admin/app/$testAppId/edit"), 200, ['dead' => 'GET api/admin/app/:id/edit']);
+$editForm = check('GET app/:id/edit 表单(#27 修复后应 200)', req('GET', "api/admin/app/$testAppId/edit"));
+// #27 回归收紧:编辑表单须预填该应用的真实 icon(修复前取不存在的 value 键必 400,退一步也可能预填空值)
+assert_true('edit 表单预填 icon 值(#27)', str_contains(json_encode($editForm, JSON_UNESCAPED_SLASHES), '/statics/system/logo.png'), mb_substr(json_encode($editForm, JSON_UNESCAPED_SLASHES), 0, 120));
 
 // except(['read']) 资源的 read 路由必须 404(TP8 ResourceRegister 提前注册曾使其复活,本票修复)
 foreach ([

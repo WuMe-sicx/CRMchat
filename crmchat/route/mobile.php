@@ -35,7 +35,6 @@ Route::group('api', function () {
             Route::get('feedback', 'Feedback/getFeedbackInfo')->name('getFeedbackInfo');//获取反馈页面广告位内容
             Route::post('upload', 'Service/upload')->name('upload');//图片上传
             Route::get('cache/:key', 'Service/getCache')->name('getCache');//获取缓存
-            Route::post('cache', 'Service/setCache')->name('setCache');//设置缓存
 
         })->middleware(MobileAuthTokenMiddleware::class);
 
