@@ -66,9 +66,12 @@ class KefuHandler extends BaseHandler
         //不是在app端把在后台替换到前台
         if ((isset($data['app']) && !$data['app']) || !isset($data['app'])) {
             $online = 1;
-            $service->update($kefuInfo['id'], ['is_backstage' => 1, 'online' => 1]);
-            $user->online = 1;
-            $user->save();
+            //在线状态跨表包事务(#49):chat_service + chat_user 无事务时一成一败会致 presence 漂移
+            $service->transaction(function () use ($service, $kefuInfo, $user) {
+                $service->update($kefuInfo['id'], ['is_backstage' => 1, 'online' => 1]);
+                $user->online = 1;
+                $user->save();
+            });
         } else {
             $online = $service->value(['id' => $kefuInfo['id']], 'online');
         }
@@ -98,13 +101,16 @@ class KefuHandler extends BaseHandler
         if ($user) {
             /** @var ChatServiceServices $service */
             $service = app()->make(ChatServiceServices::class);
-            $service->update(['user_id' => $user['user_id']], ['online' => $online]);
-            /** @var ChatUserServices $userService */
-            $userService = app()->make(ChatUserServices::class);
-            $userService->update(['id' => $user['user_id']], ['online' => $online]);
-            /** @var ChatServiceRecordServices $service */
-            $service = app()->make(ChatServiceRecordServices::class);
-            $service->updateRecord(['to_user_id' => $user['user_id']], ['online' => $online]);
+            //在线状态跨表包事务(#49):chat_service/chat_user/chat_service_record 三表手工维护无事务
+            $service->transaction(function () use ($service, $user, $online) {
+                $service->update(['user_id' => $user['user_id']], ['online' => $online]);
+                /** @var ChatUserServices $userService */
+                $userService = app()->make(ChatUserServices::class);
+                $userService->update(['id' => $user['user_id']], ['online' => $online]);
+                /** @var ChatServiceRecordServices $recordService */
+                $recordService = app()->make(ChatServiceRecordServices::class);
+                $recordService->updateRecord(['to_user_id' => $user['user_id']], ['online' => $online]);
+            });
             if ($user['to_user_id']) {
                 $fd = $this->room->uidByFd($user['to_user_id']);
                 //给当前正在聊天的用户发送上下线消息
@@ -146,10 +152,14 @@ class KefuHandler extends BaseHandler
         if ($userId) {
             /** @var ChatServiceServices $service */
             $service = app()->make(ChatServiceServices::class);
-            $service->update(['user_id' => $user['user_id']], ['online' => 0]);
-            /** @var ChatServiceRecordServices $service */
-            $service = app()->make(ChatServiceRecordServices::class);
-            $service->updateRecord(['to_user_id' => $userId], ['online' => 0]);
+            /** @var ChatServiceRecordServices $recordService */
+            $recordService = app()->make(ChatServiceRecordServices::class);
+            //跨表包事务(#49);chat_user 不在此处更新维持既有半更新语义(WS 侧登出不等同下线,
+            //与 HTTP 侧 controller\kefu\User::logout 分工一致,不在本票内扩大改动面)
+            $service->transaction(function () use ($service, $recordService, $userId) {
+                $service->update(['user_id' => $userId], ['online' => 0]);
+                $recordService->updateRecord(['to_user_id' => $userId], ['online' => 0]);
+            });
             $this->manager->pushing($this->room->getKefuRoomAll(), $response->message('online', [
                 'online' => 0,
                 'user_id' => $userId

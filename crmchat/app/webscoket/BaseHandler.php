@@ -146,38 +146,45 @@ abstract class BaseHandler
         } else {
             $data['other'] = '';
         }
-        $data = $logServices->save($data);
-        $data = $data->toArray();
-        $data['_add_time'] = $data['add_time'];
-        $data['add_time'] = strtotime($data['add_time']);
-
-        /** @var ChatUserServices $userService */
-        $userService = app()->make(ChatUserServices::class);
-        $_userInfo = $userService->getUserInfo($data['user_id'], ['nickname', 'avatar', 'version', 'is_tourist', 'online']);
-        $isTourist = $_userInfo['is_tourist'];
-        $data['nickname'] = $_userInfo['nickname'] ?? '';
-        $data['avatar'] = $_userInfo['avatar'] ?? '';
-
-        //用户向客服发送消息，判断当前客服是否在登录中
         /** @var ChatServiceRecordServices $serviceRecored */
         $serviceRecored = app()->make(ChatServiceRecordServices::class);
-        $unMessagesCount = $logServices->getMessageNum(['user_id' => $userId, 'to_user_id' => $to_user_id, 'type' => 0]);
-        //记录当前用户和他人聊天记录
-        $data['recored'] = $serviceRecored->saveRecord(
-            $user['appid'],
-            $userId,
-            $to_user_id,
-            $msn,
-            $formType ?? 0,
-            $msn_type,
-            $unMessagesCount,
-            (int)$isTourist,
-            $data['nickname'],
-            $data['avatar'],
-            $userOnline
-        );
-        $data['recored']['nickname'] = isset($_userInfo['version']) && $_userInfo['version'] ? '[' . $_userInfo['version'] . ']' . $data['recored']['nickname'] : $data['recored']['nickname'];
-        $data['recored']['_update_time'] = date('Y-m-d H:i', $data['recored']['update_time']);
+        /** @var ChatUserServices $userService */
+        $userService = app()->make(ChatUserServices::class);
+        //消息入库 + 会话汇总(未读数/预览/双向镜像)包同一事务(#46):中途失败不留孤儿消息——
+        //不会再出现"消息已入库但客服会话列表/未读不更新,客服永远看不到"
+        $unMessagesCount = 0;
+        $_userInfo = null;
+        $data = $logServices->transaction(function () use ($logServices, $serviceRecored, $userService, $data, $user, $userId, $to_user_id, $msn, $formType, $msn_type, $userOnline, &$unMessagesCount, &$_userInfo) {
+            $data = $logServices->save($data);
+            $data = $data->toArray();
+            $data['_add_time'] = $data['add_time'];
+            $data['add_time'] = strtotime($data['add_time']);
+
+            $_userInfo = $userService->getUserInfo($data['user_id'], ['nickname', 'avatar', 'version', 'is_tourist', 'online']);
+            $isTourist = $_userInfo['is_tourist'];
+            $data['nickname'] = $_userInfo['nickname'] ?? '';
+            $data['avatar'] = $_userInfo['avatar'] ?? '';
+
+            //用户向客服发送消息，判断当前客服是否在登录中
+            $unMessagesCount = $logServices->getMessageNum(['user_id' => $userId, 'to_user_id' => $to_user_id, 'type' => 0]);
+            //记录当前用户和他人聊天记录
+            $data['recored'] = $serviceRecored->saveRecord(
+                $user['appid'],
+                $userId,
+                $to_user_id,
+                $msn,
+                $formType ?? 0,
+                $msn_type,
+                $unMessagesCount,
+                (int)$isTourist,
+                $data['nickname'],
+                $data['avatar'],
+                $userOnline
+            );
+            $data['recored']['nickname'] = isset($_userInfo['version']) && $_userInfo['version'] ? '[' . $_userInfo['version'] . ']' . $data['recored']['nickname'] : $data['recored']['nickname'];
+            $data['recored']['_update_time'] = date('Y-m-d H:i', $data['recored']['update_time']);
+            return $data;
+        });
         /** @var ChatServiceServices $services */
         $services = app()->make(ChatServiceServices::class);
         $kefuInfo = $services->get(['user_id' => $to_user_id, 'appid' => $user['appid']], ['is_backstage', 'online', 'client_id', 'auto_reply']);
@@ -193,18 +200,23 @@ abstract class BaseHandler
             $isBackstage = !!$kefuInfo['is_backstage'];
         }
 
-        //开启自动回复
-        if ($auto_reply) {
+        //开启自动回复:真人客服正在与该用户实时对话时跳过,避免自动+人工双回复(#58)
+        if ($auto_reply && !($online && $kefuOnline)) {
             $app = app();
             Timer::after(100, function () use ($app, $services, $appId, $to_user_id, $other, $msn_type, $userId, $msn, $response) {
-                $data = $services->autoReply($app, $appId, $to_user_id, $userId, $msn, $msn_type, $other);
-                if ($data) {
-                    //给当前用户自动回复
-                    $toUserFd = $this->manager->getUserIdByFds($userId);
-                    $this->manager->pushing($toUserFd, $response->message('reply', $data)->getData());
-                    //给对方回复消息
-                    $toUserFd = $this->manager->getUserIdByFds($to_user_id);
-                    $this->manager->pushing($toUserFd, $response->message('chat', $data)->getData());
+                try {
+                    $data = $services->autoReply($app, $appId, $to_user_id, $userId, $msn, $msn_type, $other);
+                    if ($data) {
+                        //给当前用户自动回复
+                        $toUserFd = $this->manager->getUserIdByFds($userId);
+                        $this->manager->pushing($toUserFd, $response->message('reply', $data)->getData());
+                        //给对方回复消息
+                        $toUserFd = $this->manager->getUserIdByFds($to_user_id);
+                        $this->manager->pushing($toUserFd, $response->message('chat', $data)->getData());
+                    }
+                } catch (\Throwable $e) {
+                    //Timer 回调运行在请求生命周期之外,异常不会有任何上层兜底(#46)
+                    Log::error('自动回复失败:' . $e->getMessage());
                 }
             });
         }
@@ -379,10 +391,7 @@ abstract class BaseHandler
             if (!$res['tourist'] && $toUserId) {
                 /** @var ChatServiceRecordServices $service */
                 $service = app()->make(ChatServiceRecordServices::class);
-                $service->update(['user_id' => $userId, 'to_user_id' => $toUserId], ['mssage_num' => 0]);
-                /** @var ChatServiceDialogueRecordServices $logServices */
-                $logServices = app()->make(ChatServiceDialogueRecordServices::class);
-                $logServices->update(['user_id' => $toUserId, 'to_user_id' => $userId], ['type' => 1]);
+                $service->markRead($res['appid'], $userId, $toUserId);
             }
             return $response->message('mssage_num', ['user_id' => $toUserId, 'num' => 0, 'recored' => (object)[]]);
         }
@@ -425,23 +434,36 @@ abstract class BaseHandler
     {
         $usreId = $data['data']['user_id'] ?? 0;
         $appId = $data['data']['appid'] ?? '';
+        $type = $data['data']['type'] ?? '';
         if ($usreId) {
             /** @var ChatServiceServices $service */
             $service = app()->make(ChatServiceServices::class);
-            if (!$service->value(['appid' => $appId, 'user_id' => $usreId], 'is_app')) {
-                $service->update(['user_id' => $usreId], ['online' => 0]);
-                /** @var ChatServiceRecordServices $recordSService */
-                $recordSService = app()->make(ChatServiceRecordServices::class);
-                $recordSService->updateRecord(['to_user_id' => $usreId], ['online' => 0]);
-                /** @var ChatUserServices $userService */
-                $userService = app()->make(ChatUserServices::class);
-                $userService->update(['id' => $usreId], ['online' => 0]);
+            //幽灵离线守卫(#49):Manager::onClose 先把本 fd 从 _ws_<type><uid> 集合移除、再派发
+            //close 事件,此时该 uid 若在此类型下仍有其它存活 fd(多设备/刷新重连未完成),说明
+            //还有一条真实在线连接,不应把它误置离线("实连却显示离线"进而被 authTransfer 转走)。
+            // ponytail: 新连接的 DB online=1 写入先于其 fd 注册进 _ws_<type><uid>(见
+            // Manager::onOpen),若与本次 close 判定的窄窗口重叠,仍可能误判"无存活 fd"——
+            // 短暂让出协程给并发中的新连接一点落地时间,收窄(而非彻底消除)该竞态;彻底消除
+            // 需要连接代际号/CAS,超出本票(#49)范围,升级路径见后续票。
+            \Swoole\Coroutine::sleep(0.15);
+            if (!$service->value(['appid' => $appId, 'user_id' => $usreId], 'is_app') && !Manager::userFd($type, $usreId)) {
+                $service->transaction(function () use ($service, $appId, $usreId) {
+                    //where 补 appid(#49):跨表原子写,防止只按 user_id 定位到非本次连接归属的行
+                    $service->update(['appid' => $appId, 'user_id' => $usreId], ['online' => 0]);
+                    /** @var ChatServiceRecordServices $recordSService */
+                    $recordSService = app()->make(ChatServiceRecordServices::class);
+                    $recordSService->updateRecord(['to_user_id' => $usreId], ['online' => 0]);
+                    /** @var ChatUserServices $userService */
+                    $userService = app()->make(ChatUserServices::class);
+                    $userService->update(['id' => $usreId], ['online' => 0]);
+                });
+                //广播挪进守卫内(#49 复审):原写法广播无条件跟在守卫外,守卫刚判定"还有其它存活
+                //连接、不应下线",紧接着仍向全体客服广播这个用户已离线——直接抵消守卫本身的效果
+                $this->manager->pushing($this->room->getKefuRoomAll(), $response->message('user_online', [
+                    'online' => 0,
+                    'user_id' => $usreId
+                ]), $this->fd);
             }
-
-            $this->manager->pushing($this->room->getKefuRoomAll(), $response->message('user_online', [
-                'online' => 0,
-                'user_id' => $usreId
-            ]), $this->fd);
 
         }
     }

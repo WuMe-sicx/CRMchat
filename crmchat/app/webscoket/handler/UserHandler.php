@@ -14,7 +14,6 @@
 namespace app\webscoket\handler;
 
 use app\services\ApplicationServices;
-use app\services\chat\ChatServiceDialogueRecordServices;
 use app\services\chat\ChatServiceRecordServices;
 use app\services\chat\ChatUserServices;
 use app\webscoket\BaseHandler;
@@ -64,7 +63,9 @@ class UserHandler extends BaseHandler
             $user = $application['user'];
             /** @var ChatServiceRecordServices $service */
             $service = app()->make(ChatServiceRecordServices::class);
-            $service->updateRecord(['to_user_id' => $user['id']], ['online' => 1, 'type' => $res['form_type'] ?? 1]);
+            //$res 未定义(#58):form_type 由 Manager::onOpen 作为独立位置参数传入,落在 $this->formType,
+            //不在 $data 里——原写法恒因未定义变量退化为 1,丢失真实 form_type
+            $service->updateRecord(['to_user_id' => $user['id']], ['online' => 1, 'type' => $this->formType ?? 1]);
             //给所有在线客服人员发送当前用户上线消息
             $this->manager->pushing($this->room->getKefuRoomAll(), $response->message('user_online', [
                 'user_id' => $user['id'],
@@ -114,10 +115,13 @@ class UserHandler extends BaseHandler
 
         /** @var ChatServiceRecordServices $service */
         $service = app()->make(ChatServiceRecordServices::class);
-        $service->update(['to_user_id' => $userInfo['id']], ['online' => 1]);
         /** @var ChatUserServices $userService */
         $userService = app()->make(ChatUserServices::class);
-        $userService->update(['id' => $userInfo['id']], ['online' => 1]);
+        //在线状态跨表包事务(#49)
+        $service->transaction(function () use ($service, $userService, $userInfo) {
+            $service->update(['to_user_id' => $userInfo['id']], ['online' => 1]);
+            $userService->update(['id' => $userInfo['id']], ['online' => 1]);
+        });
 
         $toUserId = $data['to_user_id'] ?? 0;
         if ($toUserId) {
@@ -125,10 +129,7 @@ class UserHandler extends BaseHandler
             $this->room->update($this->fd, 'to_user_id', $toUserId);
             //不是游客进入记录
             if (!$frame['tourist']) {
-                $service->update(['user_id' => $userId, 'to_user_id' => $toUserId], ['mssage_num' => 0]);
-                /** @var ChatServiceDialogueRecordServices $logServices */
-                $logServices = app()->make(ChatServiceDialogueRecordServices::class);
-                $logServices->update(['user_id' => $toUserId, 'to_user_id' => $userId], ['type' => 1]);
+                $service->markRead($appId, $userId, $toUserId);
             }
 
 

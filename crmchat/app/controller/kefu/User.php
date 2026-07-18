@@ -96,7 +96,6 @@ class User extends AuthController
             unset($data['password']);
         }
 
-        $services->update($this->kefuId, $data);
         $update = [];
         if ($data['avatar']) {
             $update['avatar'] = $data['avatar'];
@@ -104,10 +103,15 @@ class User extends AuthController
         if ($data['nickname']) {
             $update['nickname'] = $data['nickname'];
         }
-        if ($update) {
-            $this->services->update(['to_user_id' => $this->kefuId], $update);
-            $userServices->update(['id' => $this->kefuInfo['user_id']], $update);
-        }
+        //反规范化字段跨表写包事务(#58):chat_service + chat_service_record + chat_user 三处
+        //冗余展示字段无事务时 partial failure 致显示漂移
+        $services->transaction(function () use ($services, $userServices, $data, $update) {
+            $services->update($this->kefuId, $data);
+            if ($update) {
+                $this->services->update(['to_user_id' => $this->kefuId], $update);
+                $userServices->update(['id' => $this->kefuInfo['user_id']], $update);
+            }
+        });
 
         return $this->success('修改成功');
     }
@@ -249,11 +253,13 @@ class User extends AuthController
         if (!count($labels) && !count($unLabelIds)) {
             return $this->fail('缺少标签id');
         }
-        if ($services->setUserLable($userId, $labels) && $services->unUserLabel($userId, $unLabelIds)) {
-            return $this->success('设置成功');
-        } else {
-            return $this->fail('设置失败');
-        }
+        //两写包事务(#58):原 && 短路写法在 setUserLable 内部异常(而非返回 false)时,
+        //unUserLabel 被整体跳过,且无事务时前面已提交的删除/写入不会回滚——标签加了没删
+        $services->transaction(function () use ($services, $userId, $labels, $unLabelIds) {
+            $services->setUserLable($userId, $labels);
+            $services->unUserLabel($userId, $unLabelIds);
+        });
+        return $this->success('设置成功');
     }
 
     /**
@@ -286,8 +292,11 @@ class User extends AuthController
     {
         $key = trim(ltrim($this->request->header(Config::get('cookie.token_name')), 'Bearer'));
         CacheService::redisHandler()->delete($key);
-        $services->update(['user_id' => $this->kefuInfo['user_id'], 'appid' => $this->kefuInfo['appid']], ['online' => 0, 'client_id' => '', 'is_app' => 0, 'is_backstage' => 0]);
-        $userServices->update(['id' => $this->kefuInfo['user_id']], ['online' => 0]);
+        //跨表包事务(#49):无事务时一成一败会致 presence 反向漂移(一表已登出、一表仍在线)
+        $services->transaction(function () use ($services, $userServices) {
+            $services->update(['user_id' => $this->kefuInfo['user_id'], 'appid' => $this->kefuInfo['appid']], ['online' => 0, 'client_id' => '', 'is_app' => 0, 'is_backstage' => 0]);
+            $userServices->update(['id' => $this->kefuInfo['user_id']], ['online' => 0]);
+        });
         return $this->success();
     }
 
@@ -343,8 +352,12 @@ class User extends AuthController
     {
         $clientId = $this->request->post('client_id', '');
         if ($clientId) {
-            $services->update(['client_id' => $clientId], ['client_id' => '']);
-            $services->update($this->kefuId, ['client_id' => $clientId]);
+            //剥离旧持有者 + 赋给当前客服包事务(#52):无事务时若第二步失败,令牌已从旧持有者
+            //移除却没有任何人持有,该设备静默不再收 UniPush 推送
+            $services->transaction(function () use ($services, $clientId) {
+                $services->update(['client_id' => $clientId], ['client_id' => '']);
+                $services->update($this->kefuId, ['client_id' => $clientId]);
+            });
             AutoBadge::dispatch([$this->kefuInfo['user_id'], 0, $this->kefuInfo['appid']]);
         }
         return $this->success();
@@ -376,13 +389,25 @@ class User extends AuthController
             }
         }
         if ($update) {
-
-            if (isset($data['phone']) && $data['phone']) {
+            $clearTourist = isset($data['phone']) && $data['phone'];
+            if ($clearTourist) {
                 $update['is_tourist'] = 0;
-                $recordServices->update(['to_user_id' => $userId], ['is_tourist' => 0]);
             }
-
-            $services->update($userId, $update);
+            //record.is_tourist + chat_user 更新包事务(#58);partial failure 致两处 is_tourist 漂移
+            $services->transaction(function () use ($services, $recordServices, $userId, $update, $clearTourist) {
+                if ($clearTourist) {
+                    $recordServices->update(['to_user_id' => $userId], ['is_tourist' => 0]);
+                }
+                $services->update($userId, $update);
+            });
+            if ($clearTourist) {
+                //ApplicationServices::createUser 的 24h Redis 缓存不随此处置 0 失效(#58),
+                //getRecord 等缓存读路径最多一天内仍见 is_tourist=1
+                $userRow = $services->get($userId, ['appid', 'uid']);
+                if ($userRow) {
+                    CacheService::redisHandler()->delete($userRow['appid'] . '-' . $userRow['uid']);
+                }
+            }
         }
         return $this->success('修改成功');
     }

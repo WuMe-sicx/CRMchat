@@ -298,15 +298,17 @@ class ChatServiceServices extends BaseServices
         //查找聊天记录
         $serviceLogList = $logServices->getServiceChatList(['appid' => $appId, 'to_user_id' => $userId], $limit, $idTo);
         $result['serviceList'] = array_reverse($logServices->tidyChat($serviceLogList));
-        try {
-            //欢迎语
-            $app = app();
-            Timer::after(1000, function () use ($app, $appId, $toUserId, $userId, $userInfo) {
+        //欢迎语:try/catch 须在 Timer 回调闭包内(#46)——闭包在 Timer::after 之后异步执行,
+        //外层 try/catch 只能捕获"调度"本身抛出的异常,回调体内的异常在 swoole 回调上下文里
+        //没有任何上层兜底,原写法形同虚设
+        $app = app();
+        Timer::after(1000, function () use ($app, $appId, $toUserId, $userId, $userInfo) {
+            try {
                 $this->welcomeWords($app, $appId, $toUserId, $userId, $userInfo);
-            });
-        } catch (\Exception $e) {
-            Log::error($e->getMessage());
-        }
+            } catch (\Throwable $e) {
+                Log::error('欢迎语发送失败:' . $e->getMessage());
+            }
+        });
         return $result;
     }
 
@@ -366,37 +368,41 @@ class ChatServiceServices extends BaseServices
             return false;
         }
         /** @var ChatServiceDialogueRecordServices $logServices */
-        $logServices = $app->make(ChatServiceDialogueRecordServices::class);
-        $data = $logServices->setApp($app)->save($data);
-        $data = $data->toArray();
-        $data['_add_time'] = $data['add_time'];
-        $data['add_time'] = strtotime($data['add_time']);
-
-        /** @var ChatUserServices $userService */
-        $userService = $app->make(ChatUserServices::class);
-        $_userInfo = $userService->setApp($app)->getUserInfo($data['user_id'], ['nickname', 'avatar', 'is_tourist']);
-        $isTourist = $_userInfo['is_tourist'];
-        $data['nickname'] = $_userInfo['nickname'] ?? '';
-        $data['avatar'] = $_userInfo['avatar'] ?? '';
-
-        //用户向客服发送消息，判断当前客服是否在登录中
+        $logServices = $app->make(ChatServiceDialogueRecordServices::class)->setApp($app);
         /** @var ChatServiceRecordServices $serviceRecored */
-        $serviceRecored = $app->make(ChatServiceRecordServices::class);
-        $unMessagesCount = $logServices->setApp($app)->getMessageNum(['user_id' => $userId, 'to_user_id' => $toUserId, 'type' => 0]);
-        //记录当前用户和他人聊天记录
-        $data['recored'] = $serviceRecored->setApp($app)->saveRecord(
-            $appId,
-            $userId,
-            $toUserId,
-            $msg,
-            $formType ?? 0,
-            $msntype,
-            $unMessagesCount,
-            (int)$isTourist,
-            $data['nickname'],
-            $data['avatar'],
-            0
-        );
+        $serviceRecored = $app->make(ChatServiceRecordServices::class)->setApp($app);
+        //消息入库 + 会话汇总同一事务(#46,与 BaseHandler::chat 主路径一致)
+        $data = $logServices->transaction(function () use ($app, $logServices, $serviceRecored, $data, $appId, $userId, $toUserId, $msg, $msntype) {
+            $data = $logServices->save($data);
+            $data = $data->toArray();
+            $data['_add_time'] = $data['add_time'];
+            $data['add_time'] = strtotime($data['add_time']);
+
+            /** @var ChatUserServices $userService */
+            $userService = $app->make(ChatUserServices::class);
+            $_userInfo = $userService->setApp($app)->getUserInfo($data['user_id'], ['nickname', 'avatar', 'is_tourist']);
+            $isTourist = $_userInfo['is_tourist'];
+            $data['nickname'] = $_userInfo['nickname'] ?? '';
+            $data['avatar'] = $_userInfo['avatar'] ?? '';
+
+            //用户向客服发送消息，判断当前客服是否在登录中
+            $unMessagesCount = $logServices->getMessageNum(['user_id' => $userId, 'to_user_id' => $toUserId, 'type' => 0]);
+            //记录当前用户和他人聊天记录
+            $data['recored'] = $serviceRecored->saveRecord(
+                $appId,
+                $userId,
+                $toUserId,
+                $msg,
+                $formType ?? 0,
+                $msntype,
+                $unMessagesCount,
+                (int)$isTourist,
+                $data['nickname'],
+                $data['avatar'],
+                0
+            );
+            return $data;
+        });
         return $data;
     }
 
@@ -435,31 +441,35 @@ class ChatServiceServices extends BaseServices
             ];
             $data['other'] = '';
             $data['msn'] = $msg;
-            $data = $logServices->save($data);
-            $data = $data->toArray();
-            $data['_add_time'] = $data['add_time'];
-            $data['add_time'] = strtotime($data['add_time']);
-            $_userInfo = $userService->setApp($app)->getUserInfo($data['user_id'], ['nickname', 'avatar', 'is_tourist', 'type']);
-            $isTourist = $_userInfo['is_tourist'];
-            $data['nickname'] = $_userInfo['nickname'] ?? '';
-            $data['avatar'] = $_userInfo['avatar'] ?? '';
-            $formType = $_userInfo['type'] ?? 0;
-            $unMessagesCount = $logServices->setApp($app)->getMessageNum(['user_id' => $userId, 'to_user_id' => $toUserId, 'type' => 0]);
-            //记录当前用户和他人聊天记录
-            $online = $this->dao->value(['appid' => $appId, 'user_id' => $toUserId], 'online');
-            $data['recored'] = $serviceRecored->setApp($app)->saveRecord(
-                $appId,
-                $userId,
-                $toUserId,
-                $msg,
-                (int)$formType,
-                1,
-                $unMessagesCount,
-                (int)$isTourist,
-                $data['nickname'],
-                $data['avatar'],
-                $online ?: 0
-            );
+            //欢迎语入库 + 会话汇总同一事务(#46)
+            $data = $logServices->transaction(function () use ($app, $logServices, $serviceRecored, $userService, $data, $appId, $userId, $toUserId, $msg) {
+                $data = $logServices->save($data);
+                $data = $data->toArray();
+                $data['_add_time'] = $data['add_time'];
+                $data['add_time'] = strtotime($data['add_time']);
+                $_userInfo = $userService->setApp($app)->getUserInfo($data['user_id'], ['nickname', 'avatar', 'is_tourist', 'type']);
+                $isTourist = $_userInfo['is_tourist'];
+                $data['nickname'] = $_userInfo['nickname'] ?? '';
+                $data['avatar'] = $_userInfo['avatar'] ?? '';
+                $formType = $_userInfo['type'] ?? 0;
+                $unMessagesCount = $logServices->getMessageNum(['user_id' => $userId, 'to_user_id' => $toUserId, 'type' => 0]);
+                //记录当前用户和他人聊天记录
+                $online = $this->dao->value(['appid' => $appId, 'user_id' => $toUserId], 'online');
+                $data['recored'] = $serviceRecored->saveRecord(
+                    $appId,
+                    $userId,
+                    $toUserId,
+                    $msg,
+                    (int)$formType,
+                    1,
+                    $unMessagesCount,
+                    (int)$isTourist,
+                    $data['nickname'],
+                    $data['avatar'],
+                    $online ?: 0
+                );
+                return $data;
+            });
             //回复给用户
             SwooleTaskService::user($app)->type('reply')->to($toUserId)->data($data)->push();
         }

@@ -198,18 +198,22 @@ class Service extends AuthController
         } else {
             unset($data['password']);
         }
-        $this->services->update($id, $data);
+        //与 store() 已包事务的写法对齐(#58):chat_service + chat_user 两写此前无事务,
+        //partial failure 致展示字段跨表漂移
+        $this->services->transaction(function () use ($id, $data, $services, $customer) {
+            $this->services->update($id, $data);
 
-        $update = [];
-        if ($data['avatar'] != $customer->avatar) {
-            $update['avatar'] = $data['avatar'];
-        }
-        if ($data['nickname'] != $customer->nickname) {
-            $update['nickname'] = $data['nickname'];
-        }
-        if ($update) {
-            $services->update($customer['user_id'], $update);
-        }
+            $update = [];
+            if ($data['avatar'] != $customer->avatar) {
+                $update['avatar'] = $data['avatar'];
+            }
+            if ($data['nickname'] != $customer->nickname) {
+                $update['nickname'] = $data['nickname'];
+            }
+            if ($update) {
+                $services->update($customer['user_id'], $update);
+            }
+        });
 
         return $this->success('修改成功!');
     }

@@ -122,6 +122,28 @@ class ChatServiceRecordServices extends BaseServices
     }
 
     /**
+     * 统一"标记已读"入口(#51):清本方向未读计数(mssage_num)+ 回执消息已读状态(dialogue.type),
+     * 两写包同一事务——原先 to_chat/UserHandler::user/AutoBadge 三处各自手写、语义已漂移
+     * (AutoBadge 长期漏了这两项,mobile 端未读因此卡住/多计)
+     * @param string $appid 复审补:两条 WHERE 缺 appid,user_id/to_user_id 是 chat_user.id,
+     *   不同 appid 下可能撞到同一对数值,与 saveRecord 镜像写的既有加固口径一致(#82)
+     * @param int $userId 当前会话方(未读数被清零的一方)
+     * @param int $toUserId 对话对象
+     */
+    public function markRead(string $appid, int $userId, int $toUserId)
+    {
+        $this->transaction(function () use ($appid, $userId, $toUserId) {
+            //锁顺序对齐消息热路径(#51 复审):BaseHandler::chat 先写 dialogue(INSERT)再写
+            //record(saveRecord);这里颠倒过来会与高并发消息写形成相反的加锁顺序,构成死锁——
+            //先 dialogue 后 record,与主路径一致
+            /** @var ChatServiceDialogueRecordServices $logServices */
+            $logServices = app()->make(ChatServiceDialogueRecordServices::class);
+            $logServices->update(['appid' => $appid, 'user_id' => $toUserId, 'to_user_id' => $userId], ['type' => 1]);
+            $this->dao->update(['appid' => $appid, 'user_id' => $userId, 'to_user_id' => $toUserId], ['mssage_num' => 0]);
+        });
+    }
+
+    /**
      * @param App $app
      * @return $this
      */
