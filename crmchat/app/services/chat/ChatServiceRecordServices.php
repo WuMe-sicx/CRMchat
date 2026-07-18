@@ -174,12 +174,19 @@ class ChatServiceRecordServices extends BaseServices
             if ($avatar) $info->avatar = $avatar;
             if ($nickname) $info->nickname = $nickname;
             $info->save();
-            $this->dao->update(['user_id' => $userId, 'to_user_id' => $toUserid], ['update_time' => time(), 'message' => $message, 'message_type' => $messageType]);
-//            return $info->toArray();
+            //appid 必须入 WHERE(#82 复审第六轮):唯一键是 (appid,user_id,to_user_id) 三列,
+            //user_id/to_user_id 是 chat_user.id,不同 appid 下的客户可能撞到同一对数值,
+            //缺 appid 会跨租户改写到别的应用同数值对的那一行
+            $this->dao->update(['appid' => $appid, 'user_id' => $userId, 'to_user_id' => $toUserid], ['update_time' => time(), 'message' => $message, 'message_type' => $messageType]);
         } else {
-            $info = $this->dao->save([
-                'user_id'      => $toUserid,
-                'to_user_id'   => $userId,
+            //首条消息并发撞唯一键 UNIQUE(appid,user_id,to_user_id)(#45/#82):原先"INSERT 失败 catch
+            //DuplicateException 再 UPDATE"的写法,在 setTransfer()/authTransfer() 这类外层已有事务的
+            //调用方下,失败的 INSERT 会让本事务对冲突行持有共享锁,随后的 UPDATE/当前读需要把共享锁
+            //升级为排他锁——3 个以上并发方同时撞键、都持共享锁等对方释放时会互相死锁(SQLSTATE
+            //40001,已实测复现)。改用单条 INSERT...ON DUPLICATE KEY UPDATE(dao 层 upsert()):
+            //从一开始就直接申请排他锁,不存在"先共享后升级"这一步,天然不会引发这类死锁
+            $where = ['appid' => $appid, 'user_id' => $toUserid, 'to_user_id' => $userId];
+            $insertData = array_merge($where, [
                 'type'         => $type,
                 'online'       => $online,
                 'message'      => $message,
@@ -190,8 +197,22 @@ class ChatServiceRecordServices extends BaseServices
                 'add_time'     => time(),
                 'update_time'  => time(),
                 'is_tourist'   => $isTourist,
-                'appid'        => $appid
-            ]);//->toArray();
+            ]);
+            $updateCols = ['type' => $type, 'message_type' => $messageType, 'update_time' => time(), 'mssage_num' => $num, 'online' => $online];
+            if ($message !== '') $updateCols['message'] = $message;
+            if ($avatar) $updateCols['avatar'] = $avatar;
+            if ($nickname) $updateCols['nickname'] = $nickname;
+            $this->dao->upsert($insertData, $updateCols);
+            //upsert 后本事务必然已对该行完成一次写入(insert 或 update 分支由 MySQL 内部原子决定,
+            //不需要、也无法感知走了哪条),回读改用 getLocked()(FOR UPDATE 当前读)与其它撞键路径
+            //保持一致的可见性保证,不依赖普通 SELECT 是否命中本事务早先建立的 REPEATABLE READ 快照
+            $info = $this->dao->getLocked($where);
+            if (!$info) {
+                throw new \RuntimeException('saveRecord upsert 后回读失败: ' . json_encode($where));
+            }
+            //镜像更新反向记录:与上方"已存在"分支保持一致,消息应双向刷新最近状态(is_tourist
+            //之类结构性字段仍以各自方向自身的写入为准,不跟随镜像);appid 必须入 WHERE,理由同上
+            $this->dao->update(['appid' => $appid, 'user_id' => $userId, 'to_user_id' => $toUserid], ['update_time' => time(), 'message' => $message, 'message_type' => $messageType]);
         }
 
         $info->append(['user']);

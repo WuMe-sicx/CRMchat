@@ -145,14 +145,23 @@ class LoginServices extends BaseServices
             $keyValue = CacheService::get($key);
             if ($keyValue === '0') {
                 $status = 1;//正在扫描中
-                $kefuInfo = $this->dao->get(['uniqid' => $key], ['account', 'uniqid']);
-                if ($kefuInfo) {
-                    $tokenInfo = $this->authLogin($kefuInfo->account);
-                    $tokenInfo['status'] = 3;
-                    $kefuInfo->uniqid = '';
-                    $kefuInfo->save();
-                    CacheService::delete($key);
-                    return $tokenInfo;
+                //并发轮询非原子消费(#57/#82):CacheService::delete() 底层 Redis DEL/文件 unlink 均只对
+                //真正移除 key 的调用方返回 true,其余并发调用方返回 false——以此为唯一签发令牌的仲裁点,
+                //而非先前"先签发后删除"(两个并发轮询都能读到未删的 key,双双签发 token)
+                if (CacheService::delete($key)) {
+                    //赢得消费权后不再归还 key:authLogin() 内部 createToken() 一成功即把 token 写入
+                    //令牌桶(JwtAuth::createToken)使其立即生效,此后任何失败(如 kefuInfo->save()
+                    //异常)都晚于"token 已生效"这一时刻——归还 key 会让下一次轮询再签发一个同样
+                    //有效的 token,反而重新引入双发。签发流程一旦开始即 fail-closed:失败只意味着
+                    //这枚二维码作废,需重新扫码,不允许重试
+                    $kefuInfo = $this->dao->get(['uniqid' => $key], ['account', 'uniqid']);
+                    if ($kefuInfo) {
+                        $tokenInfo = $this->authLogin($kefuInfo->account);
+                        $tokenInfo['status'] = 3;
+                        $kefuInfo->uniqid = '';
+                        $kefuInfo->save();
+                        return $tokenInfo;
+                    }
                 }
             } else {
                 $status = 2;//没有扫描

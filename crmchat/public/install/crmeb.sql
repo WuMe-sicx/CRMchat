@@ -810,7 +810,8 @@ ALTER TABLE `eb_chat_service_feedback`
 ALTER TABLE `eb_chat_service_record`
   ADD PRIMARY KEY (`id`),
   ADD KEY `to_uid` (`to_user_id`),
-  ADD KEY `idx_user_update` (`user_id`,`update_time`);
+  ADD KEY `idx_user_update` (`user_id`,`update_time`),
+  ADD UNIQUE KEY `uni_appid_user_touser` (`appid`,`user_id`,`to_user_id`);
 
 --
 -- Indexes for table `eb_chat_service_speechcraft`

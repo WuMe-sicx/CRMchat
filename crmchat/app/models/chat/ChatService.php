@@ -59,6 +59,18 @@ class ChatService extends BaseModel
     }
 
     /**
+     * appid搜索器(#82 复审第六轮/#96):缺失此搜索器时,BaseDao::search() 走 think-orm 的
+     * withSearchSelect 会静默丢弃 appid 条件而不报错,导致按 appid 过滤的查询实际跨租户放行——
+     * 客服转接/在线候选池等多处业务据此判定"是否为本应用的客服",必须真正生效
+     * @param Model $query
+     * @param $value
+     */
+    public function searchAppidAttr($query, $value)
+    {
+        $query->where('appid', $value);
+    }
+
+    /**
      * status搜索器
      * @param Model $query
      * @param $value

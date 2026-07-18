@@ -66,3 +66,17 @@ ALTER TABLE `eb_auxiliary` ADD UNIQUE KEY `uni_appid_binding_type` (`appid`,`bin
 ALTER TABLE `eb_chat_user_label_assist` ADD KEY `idx_label_user` (`label_id`,`user_id`);
 -- eb_system_log(#66)评估结论:不加。该表已有 KEY(admin_id)/KEY(add_time),组合索引仅省按管理员筛选页的
 -- filesort,不值得给"每个 admin 请求必写一行"的表增加第四个二级索引。
+
+-- 2026/07/18新增(④-③ 竞态票 #82,出处 #45)
+-- 会话记录 get-then-save 竞态 DB 兜底:首条消息并发会在同一 (appid,user_id,to_user_id) 插两行(客服列表
+-- 重复显示、未读/末条消息分裂)。ChatServiceRecordServices::saveRecord 恒定三列同传,无 to_user_id=0 调用方
+-- (已核实全部调用点),故直接三列等值唯一约束,无需按列拆分处理"未分配"语义。
+-- fail-closed:若存在重复组,ADD UNIQUE 将直接失败(非破坏,无数据损失)。此时不得自动删行——
+-- 保留哪一行会丢失被删行的 message/update_time/mssage_num(会话摘要展示层内容;权威历史在
+-- eb_chat_service_dialogue_record 不受影响,不丢),须人工核对后择一保留再删重复行,然后重跑本句。
+-- 参考去重语句(人工确认后执行,保留每组 update_time 最新的一行):
+--   DELETE a FROM `eb_chat_service_record` a JOIN `eb_chat_service_record` b
+--     ON a.`appid` = b.`appid` AND a.`user_id` = b.`user_id` AND a.`to_user_id` = b.`to_user_id`
+--     AND (a.`update_time` < b.`update_time` OR (a.`update_time` = b.`update_time` AND a.`id` < b.`id`));
+-- 本地开发环境实测(2026/07/18)0 重复组,ADD UNIQUE 直接成功。
+ALTER TABLE `eb_chat_service_record` ADD UNIQUE KEY `uni_appid_user_touser` (`appid`,`user_id`,`to_user_id`);

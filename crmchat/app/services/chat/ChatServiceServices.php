@@ -208,18 +208,33 @@ class ChatServiceServices extends BaseServices
         if (!$toUserId && $kefuId) {
             $toUserId = $this->dao->value(['appid' => $appId, 'status' => 1, 'id' => $kefuId], 'user_id');
         }
-        //是否为自动分配的客服
+        //是否为自动分配的客服。$staleRelationId 记录本次读到的既有 auxiliary 绑定值(无论其目标
+        //是否在线)——决定下方兜底分配时用 CAS 改派(reassignIfUnchanged,故障转移,旧值不匹配就
+        //不覆盖)还是仅不存在时写入(bindIfAbsent,真正的首次分配可能与并发首次分配竞争)。(#45/#82)
+        $staleRelationId = 0;
         if ($toUserId) {
             //查找当前用户有没有被转接,转接了使用转接人的to_user_id
             /** @var ChatServiceAuxiliaryServices $transfeerService */
             $transfeerService = app()->make(ChatServiceAuxiliaryServices::class);
             $relationId = $transfeerService->value(['appid' => $appId, 'binding_id' => $userId], 'relation_id');
             if ($relationId) {
+                $staleRelationId = $relationId;
                 //转接客服不在线继续随机分配
                 $toUserId = $this->dao->count(['appid' => $appId, 'online' => 1, 'status' => 1, 'user_id' => $relationId]) ? $relationId : 0;
             }
         }
         //对话人不再,重新查找
+        if (!$toUserId && !$staleRelationId) {
+            //先查有没有已落地的绑定(首次随机分配落地的绑定,或未携带 toUserId 时的转接绑定)——
+            //覆盖客户端本次未回传 toUserId 的重连场景,否则每次重连都会因下方随机分配而换客服(ping-pong)
+            /** @var ChatServiceAuxiliaryServices $transfeerService */
+            $transfeerService = app()->make(ChatServiceAuxiliaryServices::class);
+            $boundToUserId = $transfeerService->value(['appid' => $appId, 'binding_id' => $userId], 'relation_id');
+            if ($boundToUserId) {
+                $staleRelationId = $boundToUserId;
+                $toUserId = $this->dao->count(['appid' => $appId, 'online' => 1, 'status' => 1, 'user_id' => $boundToUserId]) ? $boundToUserId : 0;
+            }
+        }
         if (!$toUserId) {
             //查找当前在线客服
             $serviceInfoList = $this->getServiceList(['appid' => $appId, 'status' => 1, 'online' => 1]);
@@ -244,6 +259,24 @@ class ChatServiceServices extends BaseServices
             }
             if (!$toUserId) {
                 throw new ValidateException('暂无客服人员在线，请稍后联系');
+            }
+            //原子落地本次分配(#45/#82):否则下次重连(未回传 toUserId 且尚无聊天记录可循)会重新随机。
+            /** @var ChatServiceAuxiliaryServices $transfeerService */
+            $transfeerService = app()->make(ChatServiceAuxiliaryServices::class);
+            if ($staleRelationId) {
+                //上面已读到一行绑定,只是其目标离线——这是故障转移改派,不是首次分配。CAS 改派:
+                //仅当 relation_id 仍等于本次观察到的旧值(离线目标)才覆盖,否则说明期间已被另一个
+                //并发故障转移的胜者或人工转接改写,采纳返回的实际值(不能用 bindIfAbsent:它见"已
+                //存在绑定"就拒绝写入、原样返回那个离线客服,白算了这次随机;也不能用 saveAuxliary
+                //盲目覆盖:两个并发重连各自随机出不同候选时后写者胜、响应与持久化状态不一致,还
+                //可能踩掉并发发生的人工转接)
+                $toUserId = $transfeerService->reassignIfUnchanged(['appid' => $appId, 'binding_id' => $userId, 'relation_id' => $toUserId, 'old_relation_id' => $staleRelationId]);
+            } else {
+                //真正的首次分配:可能与另一个并发的首次分配竞争同一 binding_id,仅不存在时写入,
+                //并采纳返回值——两个并发请求各自随机出不同候选时,只有一个真正落库,返回值就是
+                //实际生效的那个,必须以它为准覆盖本地候选,否则并发的另一方响应会显示一个数据库
+                //里并未持久化的客服
+                $toUserId = $transfeerService->bindIfAbsent(['appid' => $appId, 'binding_id' => $userId, 'relation_id' => $toUserId]);
             }
         }
         //组合数据
