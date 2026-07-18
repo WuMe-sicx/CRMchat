@@ -261,6 +261,15 @@ $auId = $seedUser("{$T}客服A", 1, $phoneA);
 $buId = $seedUser("{$T}客服B", 1, $phoneB);
 $cId = $seedUser("{$T}客户", 0, $phoneC);
 $duId = $seedUser("{$T}客服D", 1, $phoneD);
+// 另一 appid 下的客户(供拉黑端点跨租户负向测试,#84 复审):appid 只是普通字符串列,不受
+// eb_application 是否存在这个 appid 约束,复用 tx-integrity-smoke.php 已验证过的手法
+$foreignAppId = "{$T}_foreign";
+$stmtForeignUid = $pdo->prepare("select coalesce(max(uid),0)+1 from {$PREFIX}chat_user where appid=?");
+$stmtForeignUid->execute([$foreignAppId]);
+$foreignUid = (int)$stmtForeignUid->fetchColumn();
+$pdo->prepare("insert into {$PREFIX}chat_user (uid,group_id,nickname,remark_nickname,openid,avatar,phone,last_ip,appid,remarks,is_delete,is_kefu,is_tourist,type,sex,online,version) values (?,0,?,'','','/statics/system/head_pic.png','','',?,?,0,0,0,0,0,0,'')")
+    ->execute([$foreignUid, "{$T}外来客户", $foreignAppId, SEED_MARK]);
+$foreignCId = (int)$pdo->lastInsertId();
 
 $seedKefu = function (string $account, int $userId, string $nickname, string $phone) use ($pdo, $PREFIX, $appid, $PWD): int {
     $pdo->prepare("insert into {$PREFIX}chat_service (appid,mer_id,user_id,online,account,password,avatar,nickname,phone,add_time,status,notify,customer,uniqid,is_app,is_backstage,auto_reply,welcome_words,update_time,ip,client_id) values (?,0,?,0,?,?,'/statics/system/head_pic.png',?,?,?,1,0,1,'',0,0,0,'',0,'','')")
@@ -518,9 +527,62 @@ if ($att) {
 }
 
 // —— 拉黑(删除客户 C 及其消息)+ 登出 ——
+// 级联删除范围补全(#48):C 已被投诉、有 auxiliary 转接绑定,拉黑前仍在;标签在 427/428 两行
+// 打标又立即删标测过一轮 delete 端点,这里重新打一次专供本段断言(#48 断言不复用会被清空的状态)
+check('PUT user/label/:id 打标(供#48拉黑级联断言重新打标)', req('PUT', "api/kefu/user/label/$cId", ['label_ids' => [$labelId], 'un_label_ids' => []]));
+$labelBefore = $pdo->query("select count(*) from {$PREFIX}chat_user_label_assist where user_id=$cId and label_id=$labelId")->fetchColumn();
+assert_true('拉黑前 label_assist 行存在(前置条件)', (int)$labelBefore > 0);
+$complainBefore = $pdo->prepare("select count(*) from {$PREFIX}chat_complain where user_id=?");
+$complainBefore->execute([$cId]);
+assert_true('拉黑前 complain 行存在(前置条件)', (int)$complainBefore->fetchColumn() > 0);
+$auxBefore = $pdo->prepare("select count(*) from {$PREFIX}auxiliary where binding_id=? and type=0");
+$auxBefore->execute([$cId]);
+assert_true('拉黑前 auxiliary 行存在(前置条件)', (int)$auxBefore->fetchColumn() > 0);
+
+// dialogue 的 user_id 方向(#48 新增的删除方向):此前 savelog 种的两条消息都是客服发给客户
+// (user_id=kefu,to_user_id=C),只命中旧有的 to_user_id 删除——直接种一条客户发给客服的消息,
+// 真正让 delete(['user_id'=>$cId]) 这一行有东西可删,而不是断言一个从未被命中的空操作
+$pdo->prepare("insert into {$PREFIX}chat_service_dialogue_record (appid,mer_id,msn,user_id,to_user_id,is_tourist,add_time,type,remind,msn_type,is_send,other,guid) values (?,0,?,?,?,0,?,0,0,1,1,'','')")
+    ->execute([$appid, "{$T}客户发来的消息", $cId, $auId, time()]);
+$dlgUserDirBefore = $pdo->prepare("select count(*) from {$PREFIX}chat_service_dialogue_record where user_id=?");
+$dlgUserDirBefore->execute([$cId]);
+assert_true('拉黑前 dialogue(user_id 方向)行存在(前置条件)', (int)$dlgUserDirBefore->fetchColumn() > 0);
+
+// 授权校验(#84 复审):拉黑端点原先直接拿路径 id 硬删,未验证目标是本 appid 下的客户
+// (而非客服自己的 chat_user 行)——用客服 B 的 chat_user.id($buId,is_kefu=1)试探,必须被拒
+check('PUT user/status/:id 拒绝对客服自身 chat_user 行生效(#84 复审)', req('PUT', "api/kefu/user/status/$buId"), 400, ['msg' => '用户不存在']);
+$buStillThere = $pdo->query("select count(*) from {$PREFIX}chat_user where id=$buId")->fetchColumn();
+assert_true('客服 B 的 chat_user 行未被误删', (int)$buStillThere === 1);
+// 跨租户负向(#84 二次复审):$foreignCId 是另一个 appid 下的普通客户,当前登录客服的 appid
+// 匹配不上,同样必须被拒——只测 is_kefu 分支覆盖不到这条 appid 分支
+check('PUT user/status/:id 拒绝跨租户客户(#84 二次复审)', req('PUT', "api/kefu/user/status/$foreignCId"), 400, ['msg' => '用户不存在']);
+$foreignStillThere = $pdo->query("select count(*) from {$PREFIX}chat_user where id=$foreignCId")->fetchColumn();
+assert_true('外来租户客户行未被误删', (int)$foreignStillThere === 1);
+
+// createUser 24h 身份缓存失效(#84 复审):先模拟 ApplicationServices::createUser 会写入的那个
+// key,拉黑后断言它被清空——不清的话同一外部 uid 在缓存有效期内重连会直接拿到已删除的 id
+$cUid = $pdo->query("select uid from {$PREFIX}chat_user where id=$cId")->fetchColumn();
+$cacheKey = "{$appid}-{$cUid}";
+exec($REDIS_CLI . ' set ' . escapeshellarg($cacheKey) . ' ' . escapeshellarg('__smoke_seed__') . ' EX 60', $o1, $rc1);
+if ($rc1 !== 0) throw new RuntimeException('redis set 失败,无法验证 #84 缓存失效断言');
+assert_true('拉黑前身份缓存已写入(前置条件)', trim(shell_exec($REDIS_CLI . ' exists ' . escapeshellarg($cacheKey))) === '1');
+
 check('PUT user/status/:id 拉黑', req('PUT', "api/kefu/user/status/$cId"));
 $gone = $pdo->query("select count(*) from {$PREFIX}chat_user where id=$cId")->fetchColumn();
 assert_true('拉黑后客户行已删除', (int)$gone === 0);
+$labelAfter = $pdo->query("select count(*) from {$PREFIX}chat_user_label_assist where user_id=$cId")->fetchColumn();
+assert_true('拉黑后 label_assist 行已清(#48)', (int)$labelAfter === 0);
+$complainAfter = $pdo->prepare("select count(*) from {$PREFIX}chat_complain where user_id=?");
+$complainAfter->execute([$cId]);
+assert_true('拉黑后 complain 行已清(#48)', (int)$complainAfter->fetchColumn() === 0);
+$auxAfter = $pdo->prepare("select count(*) from {$PREFIX}auxiliary where binding_id=? and type=0");
+$auxAfter->execute([$cId]);
+assert_true('拉黑后 auxiliary 行已清(#48)', (int)$auxAfter->fetchColumn() === 0);
+$dlgUserDirAfter = $pdo->prepare("select count(*) from {$PREFIX}chat_service_dialogue_record where user_id=?");
+$dlgUserDirAfter->execute([$cId]);
+assert_true('拉黑后 dialogue(user_id 方向)行已清(#48,此前从未删除)', (int)$dlgUserDirAfter->fetchColumn() === 0);
+assert_true('拉黑后 createUser 身份缓存已失效(#84 复审)', trim(shell_exec($REDIS_CLI . ' exists ' . escapeshellarg($cacheKey))) === '0');
+
 check('POST user/logout', req('POST', 'api/kefu/user/logout'));
 
 } finally {

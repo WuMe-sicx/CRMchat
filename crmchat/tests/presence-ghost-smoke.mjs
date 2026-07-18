@@ -13,10 +13,23 @@
 //  - #49 复审:守卫判定"还有其它存活连接、不下线"时,广播给其它客服的 user_online 也不应
 //    再声称该用户已离线(原写法广播跟在守卫外无条件发,直接抵消守卫效果)——用连接 B 自己
 //    作观察者断言收不到这条错误广播。
+//  - #84(④-⑤,出处 #47)WS 显式登出补齐完整重置:客服以 is_app=1+client_id 登录后,通过
+//    WS 'logout' 事件(而非 HTTP /kefu/user/logout)登出,断言 chat_service 的 online/client_id/
+//    is_app/is_backstage 与 chat_user.online 均清零——原写法 WS 侧登出只清了
+//    chat_service.online,其余字段永久残留,是幽灵在线根因之一。
 //
-// 未覆盖(留给 code review):Room::delRepeatUidFd 与 Manager 侧 _ws_<type><uid> 集合同步的
-// 改动已撤回——cc-review 复审发现其触发条件依赖 Room `$type` 属性一个与本票无关的既有竞态
-// (实测同一进程内连续两次同账号连接,该属性状态不总是确定),留待后续票单独处理。
+// 未覆盖(留给 code review):
+//  - Room::delRepeatUidFd 与 Manager 侧 _ws_<type><uid> 集合同步的改动已撤回——cc-review 复审
+//    发现其触发条件依赖 Room `$type` 属性一个与本票无关的既有竞态(实测同一进程内连续两次同
+//    账号连接,该属性状态不总是确定),留待后续票单独处理。
+//  - 心跳超时不再被当作"client_id 已失效"的证据(cc-review 复审推翻了这个设计:心跳静默不等于
+//    推送令牌失效,且默认 60s ping_timeout 下心跳超时定时器本身大概率被 swoole 协程 socket 自身
+//    的 60s recv() 超时抢先触发,见 Manager::startPingTimer 注释——8s 短超时测试实例才能绕开这个
+//    竞争,不代表默认配置下真的会触发)。client_id 现在只在显式登出时清空,见本文件的登出断言。
+//  - BaseHandler::chat() 的兜底分支修正(#84,online 卡 1 但无 client_id 时改判 authTransfer 而非
+//    静默丢消息,以及 authTransfer 候选池排除幽灵客服自己)未覆盖:需要"客服 online=1 但无存活
+//    fd 也无 client_id 且不在当前会话、且另有一个真实在线客服可接收转接"这组合态,搭建成本高于
+//    其单独价值,留给 code review。
 
 const BASE = process.argv[2] || 'http://127.0.0.1:20108';
 const ACCOUNT = process.argv[3] || 'kefu';
@@ -132,6 +145,63 @@ check(
   '两条连接都关闭后 chat_service.online 归 0(守卫不阻止真实下线)',
   mysql(`select online from ${PREFIX}chat_service where account='${ACCOUNT}'`) === '0'
 );
+
+// ============================= #84(出处 #47):WS 显式登出完整重置 =============================
+// 先种一行 online=1 的 record(KefuHandler::logout 按 to_user_id=<kefuUserId> 更新的那一行,
+// 即客户视角下这位客服的会话摘要行),严格断言归 0——避免"表里本来就没这行,查询返回空
+// 字符串"这种假阳性掩盖 record 更新真的没生效
+const recordSeedCustomerId = 930000000 + Math.floor(Math.random() * 9999999);
+const recordSeedAppId = 'presence-ghost-seed';
+const deleteRecordSeed = () => mysql(`delete from ${PREFIX}chat_service_record where appid='${recordSeedAppId}' and user_id=${recordSeedCustomerId} and to_user_id=${kefuUserId}`);
+deleteRecordSeed();
+mysql(`insert into ${PREFIX}chat_service_record (appid,user_id,to_user_id,nickname,avatar,is_tourist,online,type,add_time,update_time,mssage_num,message,message_type) values ('${recordSeedAppId}',${recordSeedCustomerId},${kefuUserId},'','',0,1,0,${Math.floor(Date.now() / 1000)},${Math.floor(Date.now() / 1000)},0,'__seed__',0)`);
+
+// try/finally(#84 三次复审):断言失败或连接异常都不应该漏清这行种子数据——原写法清理语句在
+// 最后一行,前面任何一步抛出都会跳过它,重复失败会在库里越积越多
+let wsC = null;
+try {
+  const isAppLoginRes = await fetch(`${BASE}/api/kefu/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ account: ACCOUNT, password: PWD, is_app: 1, client_id: 'presence-ghost-smoke-token' }),
+  }).then(r => r.json());
+  check('is_app 登录返回 token', isAppLoginRes.status === 200 && !!isAppLoginRes.data?.token, isAppLoginRes.msg);
+  const isAppToken = isAppLoginRes.data?.token ?? '';
+  await new Promise(r => setTimeout(r, 300));
+  check(
+    'is_app 登录后 client_id/is_app 已落库',
+    mysql(`select is_app from ${PREFIX}chat_service where account='${ACCOUNT}'`) === '1'
+    && mysql(`select client_id from ${PREFIX}chat_service where account='${ACCOUNT}'`) === 'presence-ghost-smoke-token'
+  );
+  ({ ws: wsC } = await connect(`${WS_BASE}/?type=kefu&token=${encodeURIComponent(isAppToken)}&form_type=1`));
+  await new Promise(r => setTimeout(r, 300));
+  check(
+    'is_app 登录后 chat_user.online 也已置 1(前置条件)',
+    mysql(`select online from ${PREFIX}chat_user where id=${kefuUserId}`) === '1'
+  );
+  // logout 事件的 'online' 广播 exclude 了发送者自身的 fd(KefuHandler::logout 的 pushing 第四参),
+  // 不给等直接回执,固定等一段处理时间后直接查库更可靠
+  wsC.send(JSON.stringify({ type: 'logout' }));
+  await new Promise(r => setTimeout(r, 500));
+  const chatService = {
+    is_app: mysql(`select is_app from ${PREFIX}chat_service where account='${ACCOUNT}'`),
+    client_id: mysql(`select client_id from ${PREFIX}chat_service where account='${ACCOUNT}'`),
+    is_backstage: mysql(`select is_backstage from ${PREFIX}chat_service where account='${ACCOUNT}'`),
+    online: mysql(`select online from ${PREFIX}chat_service where account='${ACCOUNT}'`),
+  };
+  const chatUserOnline = mysql(`select online from ${PREFIX}chat_user where id=${kefuUserId}`);
+  const recordOnline = mysql(`select online from ${PREFIX}chat_service_record where appid='${recordSeedAppId}' and user_id=${recordSeedCustomerId} and to_user_id=${kefuUserId}`);
+  check(
+    'WS logout 事件后 chat_service 的 online/client_id/is_app/is_backstage 均清零(#84,fullLogout)',
+    chatService.is_app === '0' && chatService.client_id === '' && chatService.is_backstage === '0' && chatService.online === '0',
+    JSON.stringify(chatService)
+  );
+  check('WS logout 事件后 chat_user.online 归 0(#84 复审)', chatUserOnline === '0', chatUserOnline);
+  check('WS logout 事件后 chat_service_record.online 归 0(#84 复审,种子行严格断言)', recordOnline === '0', recordOnline);
+} finally {
+  // 嵌套 try/finally:DB 清理本身抛错也不能吞掉 wsC.close()(#84 复审)
+  try { deleteRecordSeed(); } finally { wsC?.close(); }
+}
 
 console.log('----');
 console.log(`presence-ghost-smoke: ${pass} passed, ${fail} failed`);

@@ -15,6 +15,7 @@ namespace app\controller\kefu;
 use app\jobs\AutoBadge;
 use app\Request;
 use app\services\chat\ChatComplainServices;
+use app\services\chat\ChatServiceAuxiliaryServices;
 use app\services\chat\ChatServiceDialogueRecordServices;
 use app\services\chat\ChatServiceFeedbackServices;
 use app\services\chat\ChatServiceRecordServices;
@@ -29,6 +30,7 @@ use app\services\other\CategoryServices;
 use app\services\system\attachment\SystemAttachmentServices;
 use app\validate\chat\ChatServiceFeedbackValidate;
 use app\validate\chat\ChatServiceValidate;
+use crmeb\exceptions\AdminException;
 use crmeb\services\CacheService;
 use crmeb\services\UploadService;
 use crmeb\utils\Character;
@@ -284,19 +286,15 @@ class User extends AuthController
     /**
      * 退出登陆
      * @param ChatServiceServices $services
-     * @param ChatUserServices $userServices
      * @return mixed
      * @throws InvalidArgumentException
      */
-    public function logout(ChatServiceServices $services, ChatUserServices $userServices)
+    public function logout(ChatServiceServices $services)
     {
         $key = trim(ltrim($this->request->header(Config::get('cookie.token_name')), 'Bearer'));
         CacheService::redisHandler()->delete($key);
-        //跨表包事务(#49):无事务时一成一败会致 presence 反向漂移(一表已登出、一表仍在线)
-        $services->transaction(function () use ($services, $userServices) {
-            $services->update(['user_id' => $this->kefuInfo['user_id'], 'appid' => $this->kefuInfo['appid']], ['online' => 0, 'client_id' => '', 'is_app' => 0, 'is_backstage' => 0]);
-            $userServices->update(['id' => $this->kefuInfo['user_id']], ['online' => 0]);
-        });
+        //统一入口(#84):与 WS 侧 KefuHandler::logout 复用同一次完整重置
+        $services->fullLogout($this->kefuInfo['user_id'], $this->kefuInfo['appid']);
         return $this->success();
     }
 
@@ -439,21 +437,58 @@ class User extends AuthController
      *
      * @param ChatUserServices $services
      * @param ChatServiceDialogueRecordServices $dialogueRecordServices
+     * @param ChatServiceAuxiliaryServices $auxiliaryServices
+     * @param ChatUserLabelAssistServices $labelAssistServices
+     * @param ChatComplainServices $complainServices
      * @param $userId
      * @return mixed
      */
-    public function status(ChatUserServices $services, ChatServiceDialogueRecordServices $dialogueRecordServices, $userId)
+    public function status(ChatUserServices $services, ChatServiceDialogueRecordServices $dialogueRecordServices, ChatServiceAuxiliaryServices $auxiliaryServices, ChatUserLabelAssistServices $labelAssistServices, ChatComplainServices $complainServices, $userId)
     {
         if (!$userId) {
             return $this->fail('缺少用户id');
         }
 
-        $this->services->transaction(function () use ($userId, $dialogueRecordServices, $services) {
+        //授权校验补全(#84 复审):原写法直接拿路径 id 硬删,未验证目标属于本客服所在 appid、
+        //也未验证目标是客户而非客服本人的 chat_user 行——任意登录客服凭一个全局 chat_user.id
+        //就能删掉别的租户的客户、甚至别的客服账号关联的用户行。本票扩大了级联删除范围,这个
+        //既有口子必须先堵上再放行更大的删除半径。
+        //校验挪进事务、改当前读(#84 二次复审):校验与删除之间若隔着一次独立查询,并发管理员
+        //恰好在此窗口把该客户提升为客服时,删除仍会按 $userId 单独执行、无视这个刚发生的提升——
+        //当前读(FOR UPDATE)锁住目标行,把校验与删除收进同一事务。这把锁只保证本事务自己的
+        //校验与删除之间不会被一次成功的并发更新打断;不保证阻止并发的"提升"事务本身提交(见
+        //下方 ponytail 备注的残余窗口)。
+        // ponytail: 未消除的残余窗口(#84 三次复审,评估超出本票范围,留待后续票):
+        // admin/chat/Service::save 的"复用客户行"分支本身不加锁,是先 INSERT chat_service、
+        // 再对该 chat_user 行发一次不加锁的更新(ThinkORM Model::save() 不看底层实际影响行数,
+        // 恒定返回成功)——若那次更新恰好在本事务持锁期间发起,会被锁阻塞,待本事务提交、行已
+        // 删除后才继续执行,更新 0 行但仍"成功"返回,新建的 chat_service.user_id 留空悬引用。
+        // 根治需要改 admin/chat/Service::save(锁定并复验复用行,而非只信 save() 的布尔返回值),
+        // 那是另一个 controller 的另一条既有代码路径,不在本票(拉黑级联删除)范围内。
+        $target = null;
+        $this->services->transaction(function () use ($userId, $dialogueRecordServices, $services, $auxiliaryServices, $labelAssistServices, $complainServices, &$target) {
+            $target = $services->getLocked(['id' => $userId, 'appid' => $this->kefuInfo['appid'], 'is_kefu' => 0]);
+            if (!$target) {
+                throw new AdminException('用户不存在');
+            }
+            //级联删除范围补全(#48):原先只删了 record 双向 + dialogue 单方向,auxiliary(转接
+            //绑定)/chat_user_label_assist(标签)/chat_complain(投诉)均未清,拉黑硬删后留孤儿
+            //引用;dialogue 补上 user_id 方向(被拉黑用户自己发出的消息此前从未删除)
             $this->services->delete(['to_user_id' => $userId]);
             $this->services->delete(['user_id' => $userId]);
             $dialogueRecordServices->delete(['to_user_id' => $userId]);
+            $dialogueRecordServices->delete(['user_id' => $userId]);
+            $auxiliaryServices->delete(['binding_id' => $userId, 'type' => 0]);
+            $labelAssistServices->delete(['user_id' => $userId]);
+            $complainServices->delete(['user_id' => $userId]);
             $services->delete($userId);
         });
+        //失效 ApplicationServices::createUser 的 24h Redis 身份缓存(#84 复审):不清的话,同一
+        //外部 uid 在缓存有效期内重连会直接命中缓存返回这个已删除的 chat_user.id,继续在其它表
+        //写出新的孤儿引用,拉黑硬删等于白删。断开该用户已建立的 WS 连接、以及该连接在删除提交
+        //后仍可能继续写出新孤儿引用,需要跨进程踢线或消息写路径校验发送者存在性,本仓库尚无
+        //相应基建,评估超出本票范围,留待后续票
+        CacheService::redisHandler()->delete($target['appid'] . '-' . $target['uid']);
 
         return $this->success('拉黑成功');
     }

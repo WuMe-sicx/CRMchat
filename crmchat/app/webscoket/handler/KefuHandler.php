@@ -152,12 +152,14 @@ class KefuHandler extends BaseHandler
         if ($userId) {
             /** @var ChatServiceServices $service */
             $service = app()->make(ChatServiceServices::class);
-            /** @var ChatServiceRecordServices $recordService */
-            $recordService = app()->make(ChatServiceRecordServices::class);
-            //跨表包事务(#49);chat_user 不在此处更新维持既有半更新语义(WS 侧登出不等同下线,
-            //与 HTTP 侧 controller\kefu\User::logout 分工一致,不在本票内扩大改动面)
-            $service->transaction(function () use ($service, $recordService, $userId) {
-                $service->update(['user_id' => $userId], ['online' => 0]);
+            //WS 侧显式登出补齐完整重置(#84):原先只清 chat_service.online,client_id/is_app/
+            //is_backstage 永久残留,是 is_app 幽灵在线的根因之一——与 HTTP 侧
+            //controller\kefu\User::logout 复用同一入口(fullLogout),语义对齐(登出即完整重置)。
+            //record 表写并入同一事务(#84 复审),不再拆到 fullLogout 的事务之外
+            $service->transaction(function () use ($service, $userId, $user) {
+                $service->fullLogout($userId, $user['appid']);
+                /** @var ChatServiceRecordServices $recordService */
+                $recordService = app()->make(ChatServiceRecordServices::class);
                 $recordService->updateRecord(['to_user_id' => $userId], ['online' => 0]);
             });
             $this->manager->pushing($this->room->getKefuRoomAll(), $response->message('online', [

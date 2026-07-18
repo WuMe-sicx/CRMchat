@@ -55,6 +55,24 @@ class ChatServiceServices extends BaseServices
     }
 
     /**
+     * 客服完整登出:清 online/client_id/is_app/is_backstage(chat_service)+ online(chat_user),
+     * 跨表包事务(#84)——统一入口供 HTTP User::logout 与 WS KefuHandler::logout 复用,原先只有
+     * HTTP 侧做完整重置,WS 侧登出只清了 online,client_id/is_app 永久残留,是 is_app 幽灵在线
+     * (客服卸载/换绑 app 后消息仍推向死 client_id、永不转接给真人)的根因之一
+     * @param int $userId
+     * @param string $appid
+     */
+    public function fullLogout(int $userId, string $appid)
+    {
+        $this->transaction(function () use ($userId, $appid) {
+            $this->update(['user_id' => $userId, 'appid' => $appid], ['online' => 0, 'client_id' => '', 'is_app' => 0, 'is_backstage' => 0]);
+            /** @var ChatUserServices $userService */
+            $userService = app()->make(ChatUserServices::class);
+            $userService->update(['id' => $userId], ['online' => 0]);
+        });
+    }
+
+    /**
      * 获取客服列表
      * @param array $where
      * @return array

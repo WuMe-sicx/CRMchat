@@ -25,7 +25,7 @@ cleanup() {
     PIDS=$(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)
     [ -z "$PIDS" ] && return 0
     for P in $PIDS; do
-      PP=$(ps -o ppid= -p "$P" 2>/dev/null | tr -d ' ')
+      PP=$(ps -o ppid= -p "$P" 2>/dev/null | tr -d ' ') || true
       if [ "$P" = "$SERVER_PID" ] || [ "$PP" = "$SERVER_PID" ]; then
         kill "$P" 2>/dev/null || true
       fi
@@ -33,7 +33,7 @@ cleanup() {
     sleep 1
   done
   for P in $(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true); do
-    PP=$(ps -o ppid= -p "$P" 2>/dev/null | tr -d ' ')
+    PP=$(ps -o ppid= -p "$P" 2>/dev/null | tr -d ' ') || true
     if [ "$P" = "$SERVER_PID" ] || [ "$PP" = "$SERVER_PID" ]; then
       kill -9 "$P" 2>/dev/null || true
     fi

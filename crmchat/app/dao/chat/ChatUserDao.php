@@ -42,6 +42,17 @@ class ChatUserDao extends BaseDao
     }
 
     /**
+     * 当前读(FOR UPDATE,#84 复审):与 ChatServiceRecordDao::getLocked 同一模式,供拉黑硬删前
+     * 锁定目标行 + 复验 appid/is_kefu,消除"校验通过到删除之间目标被并发提升为客服"的窗口
+     * @param array $where
+     * @return \crmeb\basic\BaseModel|mixed|\think\Model
+     */
+    public function getLocked(array $where)
+    {
+        return $this->getModel()::where($where)->lock(true)->find();
+    }
+
+    /**
      * 获取用户列表
      * @param array $where
      * @param string $field
