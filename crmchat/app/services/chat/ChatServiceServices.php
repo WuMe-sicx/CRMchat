@@ -208,6 +208,10 @@ class ChatServiceServices extends BaseServices
         } else {
             $userId = $userInfo->id;
             $save = false;
+            // ponytail: 同 ApplicationServices::createUser——fill-blank-only 在这套数据模型下不
+            // 可行(nickname/avatar 创建时必赋值,永不为空),会破坏 #55 回归验证过的"重连改自己
+            // 头像"意图行为。保留"值变化即覆写",defacement 风险计入 #32 已知限制,一并留待
+            // 服务端可信身份凭据的后续票解决
             if (isset($user['nickname']) && $user['nickname'] && $user['nickname'] != $userInfo->nickname) {
                 $save = true;
                 $userInfo->nickname = $user['nickname'];

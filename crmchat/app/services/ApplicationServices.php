@@ -138,6 +138,10 @@ class ApplicationServices extends BaseServices
         /** @var ChatUserServices $userServices */
         $userServices = app()->make(ChatUserServices::class);
         if ($uid && ($userInfo = $userServices->get(['uid' => $uid, 'appid' => $appid]))) {
+            // ponytail: fill-blank-only 覆写限制在这里不可行——createUser 的"新建"分支必定给
+            // nickname/avatar 赋值(无客户端值时分别落"游客<uid>"/随机内置头像),既有行永不为空,
+            // "只补空字段"等于永久禁止改写,会连同"重连修改自己昵称头像"的既有意图行为(#55
+            // 回归)一起破坏。保留无条件覆写,defacement 风险与 #32 定向读取同源,一并计入已知限制
             $userInfo->nickname = $nickname;
             $userInfo->avatar = $avatar;
             $userInfo->phone = $phone;

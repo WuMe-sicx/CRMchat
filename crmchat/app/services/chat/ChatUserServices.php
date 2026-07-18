@@ -12,6 +12,7 @@
 namespace app\services\chat;
 
 
+use app\dao\chat\ChatServiceDao;
 use app\dao\chat\ChatUserDao;
 use app\services\chat\user\ChatUserGroupServices;
 use app\services\chat\user\ChatUserLabelAssistServices;
@@ -67,6 +68,57 @@ class ChatUserServices extends BaseServices
     public function getUserInfo(int $userId, array $field = ['*'], array $with = [])
     {
         return $this->dao->get($userId, $field, $with);
+    }
+
+    /**
+     * 按 appid + 客户身份限定归属后取客户资料(#31/#87 IDOR 加固,cc-review 复审后改判据):
+     * userInfo/updateUser/setUserGroup/setUserLabel/delUserLabel 等按客户端 :userId 定位
+     * 资源的写点复用此方法校验归属,跨租户或指向客服账号的目标一律返回 null
+     * @param int $userId
+     * @param string $appid
+     * @param array $field
+     * @return array|\think\Model|null
+     */
+    public function getScopedUser(int $userId, string $appid, array $field = ['*'], array $with = [])
+    {
+        $user = $this->dao->get(['id' => $userId, 'appid' => $appid], $field, $with);
+        if (!$user || $this->isKefuAccount($userId, $appid)) {
+            return null;
+        }
+        return $user;
+    }
+
+    /**
+     * getScopedUser 的当前读(FOR UPDATE)版本(#87 cc-review 三轮复审):status() 拉黑硬删原先
+     * 直接信 chat_user.is_kefu(同一不可信字段,见 isKefuAccount() 注释)当作"是客户而非客服"
+     * 的判据,任一客服可把一个 is_kefu 恰好是 0 的真实客服账号硬删——收敛为与 getScopedUser
+     * 一致的判据,同时保留原有的当前读锁定
+     * @param int $userId
+     * @param string $appid
+     * @return array|\think\Model|null
+     */
+    public function getLockedScopedUser(int $userId, string $appid)
+    {
+        $user = $this->dao->getLocked(['id' => $userId, 'appid' => $appid]);
+        if (!$user || $this->isKefuAccount($userId, $appid)) {
+            return null;
+        }
+        return $user;
+    }
+
+    /**
+     * 判据改为"是否存在对应 chat_service 行"而非 chat_user.is_kefu(cc-review 复审):后台新建
+     * 客服(admin/chat/Service::save)在"手机号无既有客户行可复用"分支插入 chat_user 时未置
+     * is_kefu=1(该列默认 0),is_kefu 在本仓库并非始终可信——直接查客服账号权威表
+     * @param int $userId
+     * @param string $appid
+     * @return bool
+     */
+    private function isKefuAccount(int $userId, string $appid): bool
+    {
+        /** @var ChatServiceDao $serviceDao */
+        $serviceDao = app()->make(ChatServiceDao::class);
+        return $serviceDao->be(['user_id' => $userId, 'appid' => $appid]);
     }
 
     /**

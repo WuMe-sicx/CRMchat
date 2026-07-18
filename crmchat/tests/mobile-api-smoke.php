@@ -439,13 +439,20 @@ assert_true('feedback 已落库', (int)$fbRow->fetchColumn() === 1);
 check('POST service/feedback 缺手机号被拒', req('POST', 'api/mobile/service/feedback', ['rela_name' => $T, 'phone' => '', 'content' => 'x']), 400, ['msg' => '请输入手机号']);
 
 // —— 缓存读写(eb_cache,快照还原兜底)——
-$cacheKey = "{$T}_mkey";
-$cv = check('GET service/cache/:key 未设置取默认', req('GET', "api/mobile/service/cache/$cacheKey"));
-assert_true('cache 默认值为空数组', is_object($cv) && (array)($cv->value ?? null) === []);
-// getDbCache 未命中时把默认值写库:断言读路径的 DB 持久化口径(json_encode)
+// 白名单收紧(#36/#87):getCache 原样透传客户端 key 给 getDbCache,可枚举读取 system_cache
+// 任意行(如 <adminId>_product_data);改为只放行 user_agreement/kf_adv 两个已知公开只读键。
+// 正向用例改用白名单键 user_agreement(不假设其既有内容,只断言结构与落库口径)
+$cv = check('GET service/cache/:key 白名单键(user_agreement,#36)', req('GET', 'api/mobile/service/cache/user_agreement'));
+assert_true('cache 白名单键返回 value 键', is_object($cv) && property_exists($cv, 'value'));
 $rawCache = $pdo->prepare("select result from {$PREFIX}cache where `key`=?");
-$rawCache->execute([$cacheKey]);
-assert_true('cache 默认值落库为 JSON 串', $rawCache->fetchColumn() === '[]');
+$rawCache->execute(['user_agreement']);
+assert_true('cache 白名单键有落库值', $rawCache->fetchColumn() !== false);
+// 负向用例:非白名单 key 一律拒绝,且不落库(fail-closed 在写入前拦截)
+$cacheKey = "{$T}_mkey";
+check('GET service/cache/:key 非白名单key被拒(#36)', req('GET', "api/mobile/service/cache/$cacheKey"), 400, ['msg' => '参数有误']);
+$probeRow = $pdo->prepare("select count(*) from {$PREFIX}cache where `key`=?");
+$probeRow->execute([$cacheKey]);
+assert_true('非白名单key未落库(#36)', (int)$probeRow->fetchColumn() === 0);
 // #30 终局(#80 复审):setCache 全仓库零调用方,却允许任意 mobile token 覆写 kf_adv/user_agreement
 // 等管理员全局键——端点删除。授权负例:即便携带合法 token 写敏感键也必须 404(路由 miss)
 [, , $scHttp] = req('POST', 'api/mobile/service/cache', ['key' => 'kf_adv', 'value' => 'pwned']);

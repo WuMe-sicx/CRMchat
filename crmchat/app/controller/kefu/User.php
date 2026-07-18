@@ -166,7 +166,9 @@ class User extends AuthController
      */
     public function userInfo(ChatUserServices $services, $userId)
     {
-        $userInfo = $services->getUserInfo((int)$userId, ['*'], ['label']);
+        //越权修复(#31/#87):原按主键直查,任一登录客服可跨租户读取任意用户 PII;改用
+        //appid + is_kefu 归属校验
+        $userInfo = $services->getScopedUser((int)$userId, $this->kefuInfo['appid'], ['*'], ['label']);
         if (!$userInfo) {
             return $this->fail('用户不存在');
         }
@@ -226,7 +228,8 @@ class User extends AuthController
         if (!$services->count(['id' => $id])) {
             return $this->fail('添加的会员标签不存在');
         }
-        if (!($userInfo = $userServices->get($userId))) {
+        //越权修复(#31/#87):原按主键直查,任一登录客服可跨租户改写任意用户分组
+        if (!($userInfo = $userServices->getScopedUser((int)$userId, $this->kefuInfo['appid']))) {
             return $this->fail('用户不存在');
         }
         if ($userInfo->group_id == $id) {
@@ -246,8 +249,12 @@ class User extends AuthController
      * @param $userId
      * @return mixed
      */
-    public function setUserLabel(ChatUserLabelAssistServices $services, $userId)
+    public function setUserLabel(ChatUserLabelAssistServices $services, ChatUserServices $userServices, $userId)
     {
+        //越权修复(#31/#87):原无归属校验,任一登录客服可跨租户改写任意用户标签
+        if (!$userServices->getScopedUser((int)$userId, $this->kefuInfo['appid'], ['id'])) {
+            return $this->fail('用户不存在');
+        }
         [$labels, $unLabelIds] = $this->request->postMore([
             ['label_ids', []],
             ['un_label_ids', []]
@@ -271,10 +278,14 @@ class User extends AuthController
      * @param $labelId
      * @return mixed
      */
-    public function delUserLabel(ChatUserLabelAssistServices $services, $userId, $labelId)
+    public function delUserLabel(ChatUserLabelAssistServices $services, ChatUserServices $userServices, $userId, $labelId)
     {
         if (!$labelId || !$userId) {
             return $this->fail('缺少参数');
+        }
+        //越权修复(#31/#87):原无归属校验,任一登录客服可跨租户删除任意用户标签
+        if (!$userServices->getScopedUser((int)$userId, $this->kefuInfo['appid'], ['id'])) {
+            return $this->fail('用户不存在');
         }
         if ($services->delete(['user_id' => $userId, 'label_id' => $labelId])) {
             return $this->success('删除成功');
@@ -370,6 +381,11 @@ class User extends AuthController
      */
     public function updateUser(ChatUserServices $services, ChatServiceRecordServices $recordServices, $userId)
     {
+        //越权修复(#31/#87):原按主键直查直改,任一登录客服可跨租户改写任意用户资料
+        $appid = $this->kefuInfo['appid'];
+        if (!$services->getScopedUser((int)$userId, $appid, ['id'])) {
+            return $this->fail('用户不存在');
+        }
         $data = $this->request->postMore([
             ['nickname', ''],
             ['remark_nickname', ''],
@@ -392,16 +408,20 @@ class User extends AuthController
                 $update['is_tourist'] = 0;
             }
             //record.is_tourist + chat_user 更新包事务(#58);partial failure 致两处 is_tourist 漂移
-            $services->transaction(function () use ($services, $recordServices, $userId, $update, $clearTourist) {
+            $services->transaction(function () use ($services, $recordServices, $userId, $update, $clearTourist, $appid) {
                 if ($clearTourist) {
-                    $recordServices->update(['to_user_id' => $userId], ['is_tourist' => 0]);
+                    $recordServices->update(['to_user_id' => $userId, 'appid' => $appid], ['is_tourist' => 0]);
                 }
-                $services->update($userId, $update);
+                //is_kefu=0 补进最终 WHERE(#87 cc-review 复审):前面的 getScopedUser 校验与这里的
+                //实际写入之间存在窗口,若目标客户恰好在此期间被 admin 提升为客服(既有 admin/chat/
+                //Service::save 复用客户行分支本身不加锁,见 #84 已知限制同源),写入仍会命中并
+                //改写这个刚变成客服账号的行——把校验条件原样带进写入的 WHERE,缩小这个窗口
+                $services->update(['id' => $userId, 'appid' => $appid, 'is_kefu' => 0], $update);
             });
             if ($clearTourist) {
                 //ApplicationServices::createUser 的 24h Redis 缓存不随此处置 0 失效(#58),
                 //getRecord 等缓存读路径最多一天内仍见 is_tourist=1
-                $userRow = $services->get($userId, ['appid', 'uid']);
+                $userRow = $services->get(['id' => $userId, 'appid' => $appid], ['appid', 'uid']);
                 if ($userRow) {
                     CacheService::redisHandler()->delete($userRow['appid'] . '-' . $userRow['uid']);
                 }
@@ -467,7 +487,11 @@ class User extends AuthController
         // 那是另一个 controller 的另一条既有代码路径,不在本票(拉黑级联删除)范围内。
         $target = null;
         $this->services->transaction(function () use ($userId, $dialogueRecordServices, $services, $auxiliaryServices, $labelAssistServices, $complainServices, &$target) {
-            $target = $services->getLocked(['id' => $userId, 'appid' => $this->kefuInfo['appid'], 'is_kefu' => 0]);
+            //权威客服判据(#87 cc-review 三轮复审):原按 chat_user.is_kefu=0 判"是客户而非客服",
+            //该字段并非始终可信(后台"无可复用手机号"分支新建客服时不会置位,见 getScopedUser
+            //同款修复)——任一客服可把一个 is_kefu 恰好是 0 的真实客服账号连同其数据硬删。改用
+            //getLockedScopedUser(),判据改为查 chat_service 权威表,同时保留原有当前读锁定
+            $target = $services->getLockedScopedUser((int)$userId, $this->kefuInfo['appid']);
             if (!$target) {
                 throw new AdminException('用户不存在');
             }
@@ -510,7 +534,7 @@ class User extends AuthController
      * @param ChatComplainServices $services
      * @return mixed
      */
-    public function complain(ChatComplainServices $services)
+    public function complain(ChatComplainServices $services, ChatUserServices $userServices)
     {
         $data = $this->request->postMore([
             ['content', ''],
@@ -518,6 +542,10 @@ class User extends AuthController
             ['cate_id', []],
         ]);
 
+        //归属校验补全(#42/#87):原 user_id 任意,可对不存在/其它租户的用户造垃圾投诉记录
+        if ($data['user_id'] && !$userServices->getScopedUser((int)$data['user_id'], $this->kefuInfo['appid'], ['id'])) {
+            return $this->fail('用户不存在');
+        }
         $data['cate_id'] = implode('/', $data['cate_id']);
         $services->save($data);
 
@@ -541,7 +569,7 @@ class User extends AuthController
      * @param ChatServiceDialogueRecordServices $recordServices
      * @return mixed
      */
-    public function savelog(ChatServiceDialogueRecordServices $recordServices)
+    public function savelog(ChatServiceDialogueRecordServices $recordServices, ChatServiceRecordServices $chatRecordServices)
     {
         $data = $this->request->postMore([
             ['other', []],
@@ -553,6 +581,11 @@ class User extends AuthController
         ]);
         if (!$data['to_user_id'] || !$data['msn']) {
             return $this->fail('缺少参数');
+        }
+        //归属校验补全(#42/#87):原 to_user_id 任意,可伪造指向任意用户的消息行;按 chat_service_record
+        //的会话归属(与 #33 getChatList 同一校验,已知限制见 #97)限定只能对已分配给自己的客户写入
+        if (!$chatRecordServices->get(['appid' => $this->kefuInfo['appid'], 'user_id' => $this->kefuInfo['user_id'], 'to_user_id' => $data['to_user_id']])) {
+            return $this->fail('无权操作该用户');
         }
         $data['appid'] = $this->kefuInfo['appid'];
         $data['user_id'] = $this->kefuInfo['user_id'];

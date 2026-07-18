@@ -101,6 +101,19 @@ class ChatServiceDialogueRecord extends BaseModel
     }
 
     /**
+     * appid搜索器(#33/#87):缺失时 BaseDao::search() 静默丢弃 appid 条件(同 #82/#96 根因),
+     * getChatList/getServiceChatList 传入的 appid 此前从未真正过滤
+     * @param Model $query
+     * @param $value
+     */
+    public function searchAppidAttr($query, $value)
+    {
+        if ($value) {
+            $query->where('appid', $value);
+        }
+    }
+
+    /**
      * 聊天记录搜索器
      * @param Model $query
      * @param $value

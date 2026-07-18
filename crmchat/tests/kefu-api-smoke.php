@@ -230,10 +230,11 @@ if (!$appid) { fwrite(STDERR, "库中无 application 行,中止\n"); exit(2); }
 $ACC_A = 'smokekfa' . bin2hex(random_bytes(6));
 $ACC_B = 'smokekfb' . bin2hex(random_bytes(6));
 $ACC_D = 'smokekfd' . bin2hex(random_bytes(6));
+$ACC_F = 'smokekff' . bin2hex(random_bytes(6));
 $PWD = bin2hex(random_bytes(12));
-on_cleanup('删除种子客服/用户/标签/分组(按唯一名)', function () use ($pdo, $PREFIX, $ACC_A, $ACC_B, $ACC_D, $T) {
-    $st = $pdo->prepare("delete from {$PREFIX}chat_service where account in (?,?,?)");
-    $st->execute([$ACC_A, $ACC_B, $ACC_D]);
+on_cleanup('删除种子客服/用户/标签/分组(按唯一名)', function () use ($pdo, $PREFIX, $ACC_A, $ACC_B, $ACC_D, $ACC_F, $T) {
+    $st = $pdo->prepare("delete from {$PREFIX}chat_service where account in (?,?,?,?)");
+    $st->execute([$ACC_A, $ACC_B, $ACC_D, $ACC_F]);
     $st = $pdo->prepare("delete from {$PREFIX}chat_user where remarks=?");
     $st->execute([SEED_MARK]);
     $st = $pdo->prepare("delete from {$PREFIX}chat_user_label where label=?");
@@ -257,10 +258,21 @@ $phoneA = $mkPhone('a', '198');
 $phoneB = $mkPhone('b', '198');
 $phoneC = $mkPhone('c', '138');
 $phoneD = $mkPhone('d', '198');
+$phoneE = $mkPhone('e', '138');
+$phoneF = $mkPhone('f', '198');
 $auId = $seedUser("{$T}客服A", 1, $phoneA);
 $buId = $seedUser("{$T}客服B", 1, $phoneB);
 $cId = $seedUser("{$T}客户", 0, $phoneC);
 $duId = $seedUser("{$T}客服D", 1, $phoneD);
+// 客户 E(同租户真实客户,is_kefu=0,但与客服 A 之间无 chat_service_record 归属行,#87 cc-review
+// 复审):比用客服 D 自己的 chat_user 行更贴近 savelog 越权修复要防的真实边界——"同租户的
+// 真实客户,只是没分配给我",而不是"目标压根不是客户"
+$eId = $seedUser("{$T}客户E", 0, $phoneE);
+// 客服 F(is_kefu=0,但确实有对应 chat_service 行,#87 cc-review 三轮复审):模拟后台
+// admin/chat/Service::save "手机号无既有客户行可复用"分支的真实数据形态——is_kefu 字段
+// 本身不可信。A/B/D 全部手工种成 is_kefu=1,不足以验证 getScopedUser/getLockedScopedUser
+// 的判据真的看 chat_service 表而非巧合地被 is_kefu 挡住
+$fuId = $seedUser("{$T}客服F", 0, $phoneF);
 // 另一 appid 下的客户(供拉黑端点跨租户负向测试,#84 复审):appid 只是普通字符串列,不受
 // eb_application 是否存在这个 appid 约束,复用 tx-integrity-smoke.php 已验证过的手法
 $foreignAppId = "{$T}_foreign";
@@ -270,6 +282,29 @@ $foreignUid = (int)$stmtForeignUid->fetchColumn();
 $pdo->prepare("insert into {$PREFIX}chat_user (uid,group_id,nickname,remark_nickname,openid,avatar,phone,last_ip,appid,remarks,is_delete,is_kefu,is_tourist,type,sex,online,version) values (?,0,?,'','','/statics/system/head_pic.png','','',?,?,0,0,0,0,0,0,'')")
     ->execute([$foreignUid, "{$T}外来客户", $foreignAppId, SEED_MARK]);
 $foreignCId = (int)$pdo->lastInsertId();
+// 另一 appid 下的在线客服(供 transfer_list 跨租户负向测试,#87 cc-review 四轮复审)
+$ACC_FOREIGN = 'smokekfg' . bin2hex(random_bytes(6));
+$stmtForeignKefuUid = $pdo->prepare("select coalesce(max(uid),0)+1 from {$PREFIX}chat_user where appid=?");
+$stmtForeignKefuUid->execute([$foreignAppId]);
+$foreignKefuUid = (int)$stmtForeignKefuUid->fetchColumn();
+$pdo->prepare("insert into {$PREFIX}chat_user (uid,group_id,nickname,remark_nickname,openid,avatar,phone,last_ip,appid,remarks,is_delete,is_kefu,is_tourist,type,sex,online,version) values (?,0,?,'','','/statics/system/head_pic.png','','',?,?,0,1,0,0,0,0,'')")
+    ->execute([$foreignKefuUid, "{$T}外来客服", $foreignAppId, SEED_MARK]);
+$foreignKefuUserId = (int)$pdo->lastInsertId();
+$pdo->prepare("insert into {$PREFIX}chat_service (appid,mer_id,user_id,online,account,password,avatar,nickname,phone,add_time,status,notify,customer,uniqid,is_app,is_backstage,auto_reply,welcome_words,update_time,ip,client_id) values (?,0,?,1,?,?,'/statics/system/head_pic.png',?,'',?,1,0,1,'',0,0,0,'',0,'','')")
+    ->execute([$foreignAppId, $foreignKefuUserId, $ACC_FOREIGN, password_hash($PWD, PASSWORD_BCRYPT), "{$T}外来客服", time()]);
+// 本租户已禁用客服(供转接目标状态校验负向测试,#87 cc-review 四轮复审):status=0,
+// $seedKefu 闭包固定 status=1,这里直接写 SQL 而非复用它
+$ACC_DISABLED = 'smokekfh' . bin2hex(random_bytes(6));
+$disabledKefuUid = $seedUser("{$T}客服禁用", 1, $mkPhone('h', '198'));
+$pdo->prepare("insert into {$PREFIX}chat_service (appid,mer_id,user_id,online,account,password,avatar,nickname,phone,add_time,status,notify,customer,uniqid,is_app,is_backstage,auto_reply,welcome_words,update_time,ip,client_id) values (?,0,?,0,?,?,'/statics/system/head_pic.png',?,?,?,0,0,1,'',0,0,0,'',0,'','')")
+    ->execute([$appid, $disabledKefuUid, $ACC_DISABLED, password_hash($PWD, PASSWORD_BCRYPT), "{$T}客服禁用", $mkPhone('h', '198'), time()]);
+// chat_user 侧已被 remarks=SEED_MARK 的通用清理覆盖;chat_service 侧不在"按唯一名"清理的
+// 账号列表(A/B/D/F)里,也不在通用前缀清扫的表清单里(该清单不含 chat_service),单独注册
+on_cleanup('删除跨租户/禁用测试客服(按账号)', function () use ($pdo, $PREFIX, $ACC_FOREIGN, $ACC_DISABLED) {
+    $st = $pdo->prepare("delete from {$PREFIX}chat_service where account in (?,?)");
+    $st->execute([$ACC_FOREIGN, $ACC_DISABLED]);
+    return true;
+});
 
 $seedKefu = function (string $account, int $userId, string $nickname, string $phone) use ($pdo, $PREFIX, $appid, $PWD): int {
     $pdo->prepare("insert into {$PREFIX}chat_service (appid,mer_id,user_id,online,account,password,avatar,nickname,phone,add_time,status,notify,customer,uniqid,is_app,is_backstage,auto_reply,welcome_words,update_time,ip,client_id) values (?,0,?,0,?,?,'/statics/system/head_pic.png',?,?,?,1,0,1,'',0,0,0,'',0,'','')")
@@ -279,6 +314,15 @@ $seedKefu = function (string $account, int $userId, string $nickname, string $ph
 $aSid = $seedKefu($ACC_A, $auId, "{$T}客服A", $phoneA);
 $bSid = $seedKefu($ACC_B, $buId, "{$T}客服B", $phoneB);
 $dSid = $seedKefu($ACC_D, $duId, "{$T}客服D", $phoneD);
+$fSid = $seedKefu($ACC_F, $fuId, "{$T}客服F", $phoneF);
+
+// #33/#42/#87 前置种子:客服 A 与客户 C 之间的会话归属记录(chat_service_record)。
+// getChatList/savelog 的越权修复按此表存在性判断"该客户是否分配给当前客服"——生产环境这行
+// 由 saveRecord()(消息热路径)自然产生,种子客户从未真实收发过消息,须手工种入一行,否则
+// 新加的归属校验会连下面本应通过的正向用例一起拒绝。已被通用前缀清扫(user_id/to_user_id
+// in ($auId,...)）覆盖,无需单独注册清理
+$pdo->prepare("insert into {$PREFIX}chat_service_record (appid,user_id,to_user_id,nickname,avatar,is_tourist,online,type,add_time,update_time,mssage_num,message,message_type) values (?,?,?,?,?,0,0,0,?,?,0,'',0)")
+    ->execute([$appid, $auId, $cId, "{$T}客户", '/statics/system/head_pic.png', time(), time()]);
 
 // 标签、分组 SQL 种行(kefu 组无对应创建接口)
 $pdo->prepare("insert into {$PREFIX}chat_user_label (label,user_id,cate_id) values (?,0,0)")->execute(["{$T}标签"]);
@@ -409,6 +453,16 @@ if (!$TOKEN) { fwrite(STDERR, "登录未返回 token,中止\n"); exit(1); }
 assert_true('登录返回结构冻结(token/exp_time/kefuInfo)', isset($login->exp_time) && isset($login->kefuInfo));
 assert_true('登录 kefuInfo 隐藏 password 等敏感键', !property_exists($login->kefuInfo, 'password') && !property_exists($login->kefuInfo, 'ip'));
 
+// 客服 D 登录(#31/#33/#34/#87 跨客服越权负向测试用身份):$TOKEN 在下方各负向断言前后
+// 临时切换到 $tokenD 再切回 $tokenA,不引入新的全局状态机制
+$loginD = check('POST api/kefu/login 客服D登录(供跨客服负向测试)', req('POST', 'api/kefu/login', ['account' => $ACC_D, 'password' => $PWD, 'is_app' => 0, 'client_id' => '']));
+$tokenD = $loginD->token ?? '';
+if (!$tokenD) { fwrite(STDERR, "客服D登录未返回token,中止\n"); exit(1); }
+$loginB = check('POST api/kefu/login 客服B登录(供二次转接测试,#87 cc-review 复审)', req('POST', 'api/kefu/login', ['account' => $ACC_B, 'password' => $PWD, 'is_app' => 0, 'client_id' => '']));
+$tokenB = $loginB->token ?? '';
+if (!$tokenB) { fwrite(STDERR, "客服B登录未返回token,中止\n"); exit(1); }
+$tokenA = $TOKEN;
+
 // —— 扫码 key 状态机(未确认路径)——
 $keyData = check('GET api/kefu/key', req('GET', 'api/kefu/key'));
 $key1 = $keyData->key ?? '';
@@ -431,18 +485,38 @@ check('GET user/record', req('GET', 'api/kefu/user/record'));
 check('GET user/count', req('GET', 'api/kefu/user/count'));
 check('GET user/info/:id', req('GET', "api/kefu/user/info/$cId"));
 check('GET user/info 不存在用户被拒', req('GET', 'api/kefu/user/info/999999999'), 400, ['msg' => '用户不存在']);
+// 越权负向(#31/#87):原按主键直查,is_kefu=1(客服B自己的 chat_user 行)与跨租户
+// (foreignCId)均须被拒——is_kefu 分支覆盖客服身份混用,appid 分支覆盖跨租户
+check('GET user/info/:id 拒绝客服自身账号(#31)', req('GET', "api/kefu/user/info/$buId"), 400, ['msg' => '用户不存在']);
+// 权威判据回归(#87 cc-review 三轮复审):客服 F 的 chat_user.is_kefu 字段本身是 0(模拟后台
+// "无可复用手机号"分支的真实数据形态),必须靠查 chat_service 权威表才能识别、拒绝——
+// 光看 is_kefu 字段会误判为普通客户放行
+check('GET user/info/:id 拒绝is_kefu字段不可信的客服账号(#87 cc-review)', req('GET', "api/kefu/user/info/$fuId"), 400, ['msg' => '用户不存在']);
+check('GET user/info/:id 拒绝跨租户客户(#31)', req('GET', "api/kefu/user/info/$foreignCId"), 400, ['msg' => '用户不存在']);
 check('GET user/label', req('GET', 'api/kefu/user/label'));
 check('GET user/label/all', req('GET', 'api/kefu/user/label/all'));
 check('PUT user/label/:id 打标', req('PUT', "api/kefu/user/label/$cId", ['label_ids' => [$labelId], 'un_label_ids' => []]));
 check('DELETE user/label/:id/:labelId 删标', req('DELETE', "api/kefu/user/label/$cId/$labelId"));
+// 越权负向(#31/#87):跨租户客户不得被打标/删标
+check('PUT user/label/:id 拒绝跨租户客户(#31)', req('PUT', "api/kefu/user/label/$foreignCId", ['label_ids' => [$labelId], 'un_label_ids' => []]), 400, ['msg' => '用户不存在']);
+check('DELETE user/label/:id/:labelId 拒绝跨租户客户(#31)', req('DELETE', "api/kefu/user/label/$foreignCId/$labelId"), 400, ['msg' => '用户不存在']);
 check('GET user/group', req('GET', 'api/kefu/user/group'));
 check('PUT user/group/:id/:gid 设分组', req('PUT', "api/kefu/user/group/$cId/$groupId"));
+check('PUT user/group/:id/:gid 拒绝跨租户客户(#31)', req('PUT', "api/kefu/user/group/$foreignCId/$groupId"), 400, ['msg' => '用户不存在']);
 check('PUT user/updateUser/:id 改客户资料', req('PUT', "api/kefu/user/updateUser/$cId", ['nickname' => "{$T}客户2", 'remark_nickname' => "{$T}备注", 'sex' => 1, 'phone' => $phoneC, 'remarks' => SEED_MARK]));
+check('PUT user/updateUser/:id 拒绝跨租户客户(#31)', req('PUT', "api/kefu/user/updateUser/$foreignCId", ['nickname' => "{$T}hack"]), 400, ['msg' => '用户不存在']);
+$foreignNickCheck = $pdo->query("select nickname from {$PREFIX}chat_user where id=$foreignCId")->fetchColumn();
+assert_true('跨租户客户资料未被越权改写(#31)', $foreignNickCheck === "{$T}外来客户", "got=$foreignNickCheck");
 
 // —— 反馈/投诉/聊天记录 ——
 check('POST user/feedback', req('POST', 'api/kefu/user/feedback', ['rela_name' => $T, 'phone' => '13800000000', 'content' => "{$T}反馈内容"]));
 check('GET user/complain', req('GET', 'api/kefu/user/complain'));
 check('POST user/complain', req('POST', 'api/kefu/user/complain', ['content' => "{$T}投诉", 'user_id' => $cId, 'cate_id' => [1, 2]]));
+// 归属校验负向(#42/#87):跨租户 user_id 被拒,不再落垃圾投诉记录
+check('POST user/complain 拒绝跨租户user_id(#42)', req('POST', 'api/kefu/user/complain', ['content' => "{$T}投诉2", 'user_id' => $foreignCId, 'cate_id' => [1]]), 400, ['msg' => '用户不存在']);
+$foreignComplainCheck = $pdo->prepare("select count(*) from {$PREFIX}chat_complain where content=?");
+$foreignComplainCheck->execute(["{$T}投诉2"]);
+assert_true('跨租户投诉未落库(#42)', (int)$foreignComplainCheck->fetchColumn() === 0);
 $log = check('POST user/savelog', req('POST', 'api/kefu/user/savelog', ['to_user_id' => $cId, 'msn' => "{$T}你好", 'msn_type' => 1, 'type' => 0, 'is_send' => 1, 'other' => []]));
 assert_true('savelog 返回补齐 nickname/_add_time', is_object($log) && property_exists($log, 'nickname') && property_exists($log, '_add_time'));
 // PHP8 兼容修复的持久化验证:空数组 other 落库 ''(对齐 WS 口径),非空数组落库 JSON
@@ -452,6 +526,13 @@ assert_true("savelog 空数组 other 落库为 ''", $otherStmt->fetchColumn() ==
 $log2 = check('POST user/savelog 非空other', req('POST', 'api/kefu/user/savelog', ['to_user_id' => $cId, 'msn' => "{$T}你好2", 'msn_type' => 1, 'type' => 0, 'is_send' => 1, 'other' => ['from' => 'smoke']]));
 $otherStmt->execute([(int)($log2->id ?? 0)]);
 assert_true('savelog 非空 other 落库为 JSON', $otherStmt->fetchColumn() === '{"from":"smoke"}');
+// 归属校验负向(#42/#87,cc-review 复审后改用真实同租户客户 E 而非客服账号):savelog 原按
+// 客户端 to_user_id 直接落库,to_user_id 指向未分配给本客服的真实客户(E 与客服 A 之间无
+// chat_service_record 归属行)必须被拒,不留伪造消息
+check('POST user/savelog 拒绝未分配用户(#42)', req('POST', 'api/kefu/user/savelog', ['to_user_id' => $eId, 'msn' => "{$T}越权消息", 'msn_type' => 1, 'type' => 0, 'is_send' => 1, 'other' => []]), 400, ['msg' => '无权操作该用户']);
+$fakeMsgCheck = $pdo->prepare("select count(*) from {$PREFIX}chat_service_dialogue_record where msn=?");
+$fakeMsgCheck->execute(["{$T}越权消息"]);
+assert_true('伪造消息未落库(#42)', (int)$fakeMsgCheck->fetchColumn() === 0);
 check('PUT user/client 空client_id零副作用', req('PUT', 'api/kefu/user/client', ['client_id' => '']));
 
 // —— 统计 ——
@@ -461,34 +542,107 @@ check('GET statistics/index?time=today', req('GET', 'api/kefu/statistics/index?t
 
 // —— service 组 ——
 check('GET service/info', req('GET', 'api/kefu/service/info'));
-check('GET service/transfer_list', req('GET', 'api/kefu/service/transfer_list'));
+$transferList = check('GET service/transfer_list', req('GET', 'api/kefu/service/transfer_list'));
+// 越权负向(#87 cc-review 四轮复审):transfer_list 原未限定 appid,跨租户在线客服(含
+// account/phone 等敏感字段)不得出现在列表里
+$transferListIds = array_map(fn($row) => (int)($row->user_id ?? 0), (array)($transferList->list ?? []));
+assert_true('transfer_list 不含跨租户客服(#87 cc-review)', !in_array($foreignKefuUserId, $transferListIds, true), 'ids=' . implode(',', $transferListIds));
 check('GET service/cate?type=0 公共分类', req('GET', 'api/kefu/service/cate?type=0'));
 check('GET service/cate?type=1 个人分类', req('GET', 'api/kefu/service/cate?type=1'));
 check('POST service/cate 建分类', req('POST', 'api/kefu/service/cate', ['name' => "{$T}分类", 'sort' => 0]));
 $cateId = (int)$pdo->query("select id from {$PREFIX}category where name='{$T}分类'")->fetchColumn();
 assert_true('分类已落库', $cateId > 0);
 check('PUT service/cate/:id 改分类', req('PUT', "api/kefu/service/cate/$cateId", ['name' => "{$T}b", 'sort' => 1])); // editCate 限 10 字,$T 恰 9 字
+// 越权负向(#34/#87):分类原按主键直查,无 owner_id 归属校验,任一客服可跨客服改删他人分类
+$TOKEN = $tokenD;
+check('PUT service/cate/:id 拒绝跨客服改分类(#34)', req('PUT', "api/kefu/service/cate/$cateId", ['name' => "{$T}h", 'sort' => 9]), 400, ['msg' => '分类没有查到无法删除']); // editCate 限 10 字,$T 恰 9 字
+$TOKEN = $tokenA;
+$cateNameCheck = $pdo->query("select name from {$PREFIX}category where id=$cateId")->fetchColumn();
+assert_true('分类未被跨客服改写(#34)', $cateNameCheck === "{$T}b", "got=$cateNameCheck");
 check('GET service/speechcraft?type=0 公共话术', req('GET', 'api/kefu/service/speechcraft?type=0'));
 check('GET service/speechcraft?type=1 个人话术', req('GET', 'api/kefu/service/speechcraft?type=1'));
 check('POST service/speechcraft 建话术', req('POST', 'api/kefu/service/speechcraft', ['title' => "{$T}话术", 'cate_id' => $cateId, 'message' => "{$T}话术内容", 'sort' => 0]));
 $scId = (int)$pdo->query("select id from {$PREFIX}chat_service_speechcraft where title='{$T}话术'")->fetchColumn();
 assert_true('话术已落库', $scId > 0);
 check('PUT service/speechcraft/:id 改话术', req('PUT', "api/kefu/service/speechcraft/$scId", ['title' => "{$T}话术2", 'cate_id' => $cateId, 'message' => "{$T}话术内容2"]));
+// 越权负向(#34/#87):原只挡"公共话术",未校验 kefu_id 是否为调用者本人,任一客服可跨客服
+// 改删他人私有话术。editSpeechcraft 会先校验 cate_id 归属调用者本人,须先给 D 建一个自己的
+// 分类供 cate_id 通过前置校验,才能真正走到并验证本次新加的 kefu_id 归属校验(否则会被
+// "您选择的分类不存在"这条更早的校验挡住,验证不到目标断言)
+$TOKEN = $tokenD;
+check('POST service/cate 建D自己的分类(供#34测试)', req('POST', 'api/kefu/service/cate', ['name' => "{$T}d", 'sort' => 0]));
+$dCateId = (int)$pdo->query("select id from {$PREFIX}category where name='{$T}d'")->fetchColumn();
+assert_true('D的分类已落库', $dCateId > 0);
+check('PUT service/speechcraft/:id 拒绝跨客服改话术(#34)', req('PUT', "api/kefu/service/speechcraft/$scId", ['title' => "{$T}h", 'cate_id' => $dCateId, 'message' => 'hack']), 400, ['msg' => '无权修改该话术']);
+check('DELETE service/speechcraft/:id 拒绝跨客服删话术(#34)', req('DELETE', "api/kefu/service/speechcraft/$scId"), 400, ['msg' => '无权删除该话术']);
+$TOKEN = $tokenA;
+$scTitleCheck = $pdo->query("select title from {$PREFIX}chat_service_speechcraft where id=$scId")->fetchColumn();
+assert_true('话术未被跨客服改写/删除(#34)', $scTitleCheck === "{$T}话术2", "got=$scTitleCheck");
 check('DELETE service/speechcraft/:id', req('DELETE', "api/kefu/service/speechcraft/$scId"));
+// 越权负向(#34/#87,cc-review 复审补充):deleteCate 此前只测过 editCate 的跨客服拒绝,
+// deleteCate 自身的跨客服路径未覆盖
+$TOKEN = $tokenD;
+check('DELETE service/cate/:id 拒绝跨客服删分类(#34)', req('DELETE', "api/kefu/service/cate/$cateId"), 400, ['msg' => '分类不存在']);
+$TOKEN = $tokenA;
+$cateStillThere = $pdo->query("select count(*) from {$PREFIX}category where id=$cateId")->fetchColumn();
+assert_true('分类未被跨客服删除(#34)', (int)$cateStillThere === 1);
 check('DELETE service/cate/:id', req('DELETE', "api/kefu/service/cate/$cateId"));
 check('GET service/auth_reply', req('GET', 'api/kefu/service/auth_reply'));
 check('POST service/auth_reply/0 新建', req('POST', 'api/kefu/service/auth_reply/0', ['keyword' => "{$T}关键词", 'content' => "{$T}回复", 'sort' => 0]));
 $replyId = (int)$pdo->query("select id from {$PREFIX}chat_auto_reply where keyword='{$T}关键词'")->fetchColumn();
 assert_true('自动回复已落库', $replyId > 0);
 check('POST service/auth_reply/:id 修改', req('POST', "api/kefu/service/auth_reply/$replyId", ['keyword' => "{$T}关键词2", 'content' => "{$T}回复2", 'sort' => 1]));
+// 越权负向(#34/#87,cc-review 复审后 update 分支改为显式拒绝而非静默 no-op):原按主键直改
+// 直删,无 appid+user_id 归属校验
+$TOKEN = $tokenD;
+check('POST service/auth_reply/:id 拒绝跨客服写入(#34)', req('POST', "api/kefu/service/auth_reply/$replyId", ['keyword' => "{$T}hack", 'content' => 'hack', 'sort' => 9]), 400, ['msg' => '自动回复不存在']);
+check('DELETE service/auth_reply/:id 拒绝跨客服删除(#34)', req('DELETE', "api/kefu/service/auth_reply/$replyId"), 400, ['msg' => '删除失败']);
+$TOKEN = $tokenA;
+$replyKeywordCheck = $pdo->query("select keyword from {$PREFIX}chat_auto_reply where id=$replyId")->fetchColumn();
+assert_true('自动回复未被跨客服改写(#34)', $replyKeywordCheck === "{$T}关键词2", "got=$replyKeywordCheck");
 check('DELETE service/auth_reply/:id', req('DELETE', "api/kefu/service/auth_reply/$replyId"));
 check('PUT service/auth_reply/:value 开自动回复', req('PUT', 'api/kefu/service/auth_reply/1'));
 check('PUT service/backstage/:v 后台运行', req('PUT', 'api/kefu/service/backstage/1'));
 // getChatList 走 postMore→param(),真实前端以 query 传参(GET 的 JSON body 不进 param 合并)
-check('GET service/list 聊天记录', req('GET', "api/kefu/service/list?user_id=$cId&upperId=0&is_tourist=0"));
+// 隔离补充断言(#33/#87,cc-review 复审):先种一条客服 B 与客户 C 的历史消息、一条客服 A
+// 与客户 C 的历史消息,验证 A 的会话视图(chat=[A,C])只包含自己那条、不夹带 B 的历史——
+// 只断言"不含 B 的消息"在查询意外返回空列表时也会通过,补一条"必须含 A 自己的消息"兜底
+$foreignMsgMarker = "{$T}B专属消息";
+$ownMsgMarker = "{$T}A专属消息";
+$pdo->prepare("insert into {$PREFIX}chat_service_dialogue_record (appid,mer_id,msn,user_id,to_user_id,is_tourist,add_time,type,remind,msn_type,is_send,other,guid) values (?,0,?,?,?,0,?,0,0,1,1,'','')")
+    ->execute([$appid, $foreignMsgMarker, $buId, $cId, time()]);
+$pdo->prepare("insert into {$PREFIX}chat_service_dialogue_record (appid,mer_id,msn,user_id,to_user_id,is_tourist,add_time,type,remind,msn_type,is_send,other,guid) values (?,0,?,?,?,0,?,0,0,1,1,'','')")
+    ->execute([$appid, $ownMsgMarker, $auId, $cId, time()]);
+$chatList = check('GET service/list 聊天记录', req('GET', "api/kefu/service/list?user_id=$cId&upperId=0&is_tourist=0"));
+$leaked = false;
+$hasOwn = false;
+foreach ((array)$chatList as $item) {
+    if (($item->msn ?? '') === $foreignMsgMarker) { $leaked = true; }
+    if (($item->msn ?? '') === $ownMsgMarker) { $hasOwn = true; }
+}
+assert_true('聊天记录不夹带其他客服的历史消息(#33)', !$leaked);
+assert_true('聊天记录确实包含本客服自己的消息(#87 cc-review,防查询空结果假阳性)', $hasOwn);
+// 越权负向(#33/#87):原按 to_user_id 单键查,返回该客户与全部客服的完整会话;客服 D 与
+// 客户 C 之间无 chat_service_record 归属行,跨客服读取必须被拒
+$TOKEN = $tokenD;
+check('GET service/list 拒绝跨客服读取(#33)', req('GET', "api/kefu/service/list?user_id=$cId&upperId=0&is_tourist=0"), 400, ['msg' => '无权查看该会话']);
+$TOKEN = $tokenA;
+// 越权负向补充(#87 cc-review 四轮复审):自转接(kfuUserId===kefuToUserId)与转给已禁用
+// 客服均须被拒,且不消耗/改写客户 C 现有的归属行(供下面正式转接使用)
+check('POST service/transfer 拒绝自转接(#87 cc-review)', req('POST', 'api/kefu/service/transfer', ['kefuToUserId' => $auId, 'user_id' => $cId]), 400, ['msg' => '不能转接给自己']);
+check('POST service/transfer 拒绝转给已禁用客服(#87 cc-review)', req('POST', 'api/kefu/service/transfer', ['kefuToUserId' => $disabledKefuUid, 'user_id' => $cId]), 400, ['msg' => '目标客服不存在']);
+$cRecordStillA = $pdo->prepare("select count(*) from {$PREFIX}chat_service_record where appid=? and user_id=? and to_user_id=?");
+$cRecordStillA->execute([$appid, $auId, $cId]);
+assert_true('自转接/禁用目标拒绝后客户C归属未变(#87 cc-review)', (int)$cRecordStillA->fetchColumn() === 1);
 check('POST service/transfer 转接', req('POST', 'api/kefu/service/transfer', ['kefuToUserId' => $buId, 'user_id' => $cId]));
+// 越权负向(#87 cc-review 复审):转接后 A 已不持有客户 C 的分配关系,再次转接必须被拒
+// (原逻辑不校验调用者当前是否持有该客户,任一客服都能"转走"任意客户,详见 setTransfer 修复)
+check('POST service/transfer 拒绝非当前持有人转接(#87 cc-review)', req('POST', 'api/kefu/service/transfer', ['kefuToUserId' => $duId, 'user_id' => $cId]), 400, ['msg' => '您与该用户没有会话,无法转接']);
 // #81 唯一键回归:二次转接换目标客服,saveAuxliary 应幂等更新既有行而非插新行撞 UNIQUE(appid,binding_id,type)
+// 转接后客户 C 现由客服 B 持有,二次转接须由 B(当前持有人)发起,而非原客服 A
+$TOKEN = $tokenB;
 check('POST service/transfer 二次转接换客服(#81)', req('POST', 'api/kefu/service/transfer', ['kefuToUserId' => $duId, 'user_id' => $cId]));
+$TOKEN = $tokenA;
 $auxStmt = $pdo->prepare("select count(*), max(relation_id) from {$PREFIX}auxiliary where type=0 and appid=? and binding_id=?");
 $auxStmt->execute([$appid, $cId]);
 [$auxCnt, $auxRel] = $auxStmt->fetch(PDO::FETCH_NUM);
@@ -553,6 +707,11 @@ assert_true('拉黑前 dialogue(user_id 方向)行存在(前置条件)', (int)$d
 check('PUT user/status/:id 拒绝对客服自身 chat_user 行生效(#84 复审)', req('PUT', "api/kefu/user/status/$buId"), 400, ['msg' => '用户不存在']);
 $buStillThere = $pdo->query("select count(*) from {$PREFIX}chat_user where id=$buId")->fetchColumn();
 assert_true('客服 B 的 chat_user 行未被误删', (int)$buStillThere === 1);
+// 权威判据回归(#87 cc-review 三轮复审):客服 F 的 is_kefu 字段本身是 0,原判据(is_kefu=0
+// 即当客户处理)会误放行拉黑硬删——getLockedScopedUser 必须靠查 chat_service 权威表拒绝
+check('PUT user/status/:id 拒绝is_kefu字段不可信的客服账号(#87 cc-review)', req('PUT', "api/kefu/user/status/$fuId"), 400, ['msg' => '用户不存在']);
+$fuStillThere = $pdo->query("select count(*) from {$PREFIX}chat_user where id=$fuId")->fetchColumn();
+assert_true('is_kefu不可信的客服账号未被误删(#87 cc-review)', (int)$fuStillThere === 1);
 // 跨租户负向(#84 二次复审):$foreignCId 是另一个 appid 下的普通客户,当前登录客服的 appid
 // 匹配不上,同样必须被拒——只测 is_kefu 分支覆盖不到这条 appid 分支
 check('PUT user/status/:id 拒绝跨租户客户(#84 二次复审)', req('PUT', "api/kefu/user/status/$foreignCId"), 400, ['msg' => '用户不存在']);

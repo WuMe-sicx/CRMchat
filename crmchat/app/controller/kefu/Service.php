@@ -54,6 +54,10 @@ class Service extends AuthController
         $where = $request->getMore([
             ['nickname', ''],
         ]);
+        //越权修复(#87 cc-review 二轮复审):原 $where 从未带 appid,任一客服可枚举查看全平台
+        //(跨租户)在线客服列表,含 account/phone 等敏感字段;ChatService 模型已有 searchAppidAttr
+        //(#82),只是这条调用点从未把 appid 放进查询条件
+        $where['appid'] = $this->kefuInfo['appid'];
         return $this->success($this->services->getServiceList($where, [$this->kefuInfo['user_id'], $userId]));
     }
 
@@ -127,7 +131,9 @@ class Service extends AuthController
             return $this->fail('分类字数长度不能超过10个字');
         }
 
-        $cateInfo = $services->get($id);
+        //越权修复(#34/#87):原按主键直查,任一登录客服可跨客服改写他人分类;对齐 getCateList/
+        //saveCate 已有的 owner_id 作用域
+        $cateInfo = $services->get(['id' => $id, 'owner_id' => $this->kefuId]);
         if (!$cateInfo) {
             return $this->fail('分类没有查到无法删除');
         }
@@ -149,7 +155,8 @@ class Service extends AuthController
      */
     public function deleteCate(CategoryServices $services, ChatServiceSpeechcraftServices $speechcraftServices, $id)
     {
-        $cateInfo = $services->get($id);
+        //越权修复(#34/#87):同 editCate,补 owner_id 作用域
+        $cateInfo = $services->get(['id' => $id, 'owner_id' => $this->kefuId]);
         if (!$cateInfo) {
             return $this->fail('分类不存在');
         }
@@ -241,6 +248,11 @@ class Service extends AuthController
         if (!$speechcraft->kefu_id) {
             return $this->fail('公共话术不能修改');
         }
+        //越权修复(#34/#87):原只挡"公共话术",未校验 kefu_id 是否为调用者本人,任一客服可
+        //跨客服改写他人私有话术
+        if ($speechcraft->kefu_id != $this->kefuId) {
+            return $this->fail('无权修改该话术');
+        }
         $speechcraft->title = $data['title'];
         if ($data['cate_id']) {
             $speechcraft->cate_id = $data['cate_id'];
@@ -265,6 +277,11 @@ class Service extends AuthController
         $speechcraft = $services->get($id);
         if (!$speechcraft) {
             return $this->fail('话术没有被查到');
+        }
+        //越权修复(#34/#87):原完全无归属校验,任一客服可删除他人私有话术(甚至公共话术);
+        //对齐 editSpeechcraft 的口径,非本人私有话术一律拒绝
+        if ($speechcraft->kefu_id != $this->kefuId) {
+            return $this->fail('无权删除该话术');
         }
         if ($speechcraft->delete()) {
             return $this->success('删除成功');
@@ -377,7 +394,14 @@ class Service extends AuthController
         }
 
         if ($id) {
-            $services->update(['id' => $id], $data);
+            //越权修复(#34/#87,cc-review 复审后改为显式拒绝):原按主键直改,任一客服可跨客服/
+            //跨租户改写他人自动回复。仅收紧 update 的 WHERE 时,跨客服请求会命中 0 行但控制器
+            //仍无条件返回"保存成功"——响应对调用方撒谎(也掩盖了越权尝试),改为先按同一作用域
+            //查存在性,不存在就明确拒绝
+            if (!$services->get(['id' => $id, 'appid' => $this->kefuInfo['appid'], 'user_id' => $this->kefuInfo['user_id']])) {
+                return $this->fail('自动回复不存在');
+            }
+            $services->update(['id' => $id, 'appid' => $this->kefuInfo['appid'], 'user_id' => $this->kefuInfo['user_id']], $data);
         } else {
             $data['user_id'] = $this->kefuInfo['user_id'];
             $data['appid'] = $this->kefuInfo['appid'];
@@ -399,7 +423,8 @@ class Service extends AuthController
             return $this->fail('缺少参数');
         }
 
-        if ($services->delete($id)) {
+        //越权修复(#34/#87):原按主键直删,任一客服可跨客服/跨租户删除他人自动回复
+        if ($services->delete(['id' => $id, 'appid' => $this->kefuInfo['appid'], 'user_id' => $this->kefuInfo['user_id']])) {
             return $this->success('删除成功');
         } else {
             return $this->fail('删除失败');

@@ -29,6 +29,13 @@ use think\db\exception\ModelNotFoundException;
 class Service extends AuthController
 {
     /**
+     * getCache 允许读取的公开缓存 key 白名单(#36/#87):setCache 越权写端点已在 ④-1 移除
+     * (#80),getCache 仍把客户端传入的 key 原样透传给 getDbCache,可枚举读取 system_cache
+     * 表内任意键(如 <adminId>_product_data 管理员表单数据)。只保留业务已知的公开只读键
+     */
+    private const PUBLIC_CACHE_KEYS = ['kf_adv', 'user_agreement'];
+
+    /**
      * Service constructor.
      * @param ChatServiceServices $services
      */
@@ -64,6 +71,16 @@ class Service extends AuthController
             ['openid', ''],
             ['type', ''],
         ]);
+
+        //越权缓解(#32/#87 partial mitigation)——已尝试并放弃按 IP 限流(cc-review 二轮复审):
+        //Request::ip() 无条件信任客户端可控的 X-Forwarded-For 等请求头,按它限流形同虚设,
+        //随手换个头就能绕过;改用 REMOTE_ADDR(TCP 对端地址)则在生产 nginx 反代 swoole 的
+        //拓扑下所有真实访客共享同一地址——攻击者发 61 次请求即可让全体真实访客被拒 60 秒,
+        //反而制造出一个此前不存在的、可重复触发的整租户级 DoS,比"限流形同虚设"更差。两个
+        //方案都不安全,不带可信代理清单(需要新增配置与识别逻辑,超出本票的"部分缓解"范围,
+        //见 #32 已知限制)就没有两全的做法,故不在 mobile HTTP 面做按来源限流,只保留 WS 侧
+        //按连接(fd)限流(UserHandler::user,不共享单一来源、无此 DoS 面)
+
         //优先使用指定客服
         if ($kefuUd && $toUserId) {
             $toUserId = 0;
@@ -89,6 +106,9 @@ class Service extends AuthController
      */
     public function getCache($key)
     {
+        if (!in_array($key, self::PUBLIC_CACHE_KEYS, true)) {
+            return $this->fail('参数有误');
+        }
         /** @var CacheServices $cache */
         $cache = app()->make(CacheServices::class);
         $value = $cache->getDbCache($key, []);
